@@ -105,6 +105,7 @@ jobs:
       # v1.0.0 tag found the two halves disagreeing, and all three
       # packages died on a cp of a file that was never there.
       - name: Build
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --locked --release --target "$TARGET"
