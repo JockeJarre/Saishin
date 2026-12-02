@@ -99,8 +99,15 @@ jobs:
           python -m pip install --quiet pillow
           python saishin-png-icon-set/make_saishin_ico.py
 
+      # Built for the target named in the matrix, so the Package step finds
+      # the binaries in target/<target>/release, exactly where cargo put
+      # them. Plain `cargo build` writes to target/release - the first
+      # v1.0.0 tag found the two halves disagreeing, and all three
+      # packages died on a cp of a file that was never there.
       - name: Build
-        run: cargo build --locked --release
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release --target "$TARGET"
 
       # A bundle the user can unpack anywhere: the binaries, the annotated
       # sample configuration, and the README. Windows ships the launcher that
