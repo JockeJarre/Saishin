@@ -5,6 +5,10 @@ name: Release
 #   git push main --follow-tags
 # The tag must match the version in Cargo.toml, because that is the version
 # the binary reports with -V.
+#
+# The release opens as a pre-release and stays one until someone promotes it
+# on the release page: builds are downloadable the moment the tag lands, and
+# /releases/latest only starts pointing at them once they are approved.
 
 on:
   push:
@@ -172,5 +176,14 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: saishin ${{ needs.version.outputs.version }}
           generate_release_notes: true
-          make_latest: "true"
+          # Every release opens as a pre-release: the tag publishes the
+          # builds, and the stamp of approval - unmarking the pre-release
+          # checkbox on the release page - is the promotion. /releases/latest
+          # keeps pointing at the last approved version until then, which is
+          # the whole point: a tagged build is downloadable the moment it
+          # exists and trusted by the latest-link only once it deserves it.
+          # (make_latest and prerelease are enemies: GitHub marks only full
+          # releases as latest, so the promotion's own step flips this off.)
+          prerelease: true
+          make_latest: "false"
           files: dist/*
