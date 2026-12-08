@@ -214,3 +214,5 @@ jobs:
           if sizes != want:
               sys.exit(f"{path} holds {sizes}, expected {want}")
           PY
+
+# CI retrigger: Actions recheck 2026-12-08.
