@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const USER_AGENT: &str = "saishin/1.0";
-const PARALLEL_CHUNKS: usize = 4;
+pub(crate) const PARALLEL_CHUNKS: usize = 4;
 const PARALLEL_MIN_BYTES: u64 = 8_000_000;
 
 /// Fast downloads would otherwise repaint the progress line on every 80 KB
@@ -40,6 +40,20 @@ fn record_partial(path: &str) {
 /// The pieces so far, with the list emptied: the window asks once per run.
 pub fn take_partials() -> Vec<String> {
     std::mem::take(&mut *PARTIALS.lock().unwrap_or_else(|guard| guard.into_inner()))
+}
+
+/// Throws out the unwritten pieces of one destination. A piece on disk is the
+/// start of the bytes of the last transfer of that name, and a transfer that
+/// resumes from it puts those bytes at the front of the new file. A version
+/// pick in the window decides that the file at a path belongs to another
+/// build, and calls this for every row it moves, so a pick starts its rows
+/// from the picked version's bytes and not from the bytes of the one that
+/// occupied the name. Missing pieces are the normal case and are ignored.
+pub fn abandon_pieces(destination: &str) {
+    let _ = std::fs::remove_file(format!("{destination}.part"));
+    for chunk in 0..PARALLEL_CHUNKS {
+        let _ = std::fs::remove_file(format!("{destination}.part.{chunk}"));
+    }
 }
 
 pub struct Downloader {
@@ -624,6 +638,33 @@ mod tests {
 
         assert_eq!(take_partials(), vec![listed]);
         assert!(take_partials().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_pick_throws_out_the_pieces_of_the_name_it_takes_over() {
+        let dir = std::env::temp_dir().join(format!("saishin-abandon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("dmdext.zip");
+        let listed = destination.to_string_lossy().to_string();
+        std::fs::write(format!("{listed}.part"), "the whole file").unwrap();
+        for chunk in 0..PARALLEL_CHUNKS {
+            std::fs::write(format!("{listed}.part.{chunk}"), "a quarter").unwrap();
+        }
+        std::fs::write(dir.join("dmdext"), "the finished file is not a piece").unwrap();
+
+        abandon_pieces(&listed);
+
+        let mut pieces = vec!["dmdext.zip.part".to_string()];
+        pieces.extend((0..PARALLEL_CHUNKS).map(|chunk| format!("dmdext.zip.part.{chunk}")));
+        for name in &pieces {
+            assert!(!dir.join(name).exists(), "{name} outlived the pick");
+        }
+        // Only pieces go. What is finished at that path is a version's own
+        // file, and the choice about it belongs to the window's replace rule.
+        assert!(dir.join("dmdext").exists());
+        // A row nobody picked has nothing to throw out.
+        abandon_pieces(dir.join("never-touched.zip").to_string_lossy().as_ref());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

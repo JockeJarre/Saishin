@@ -89,7 +89,10 @@ workflow = CI
 runs = 10
 ; 'workflow' is a glob against the workflow name (the 'name:' line in the
 ; file); 'filters' match the artifact name, and the saved file gets .zip
-; appended to it.
+; appended to it. Every filter is read twice here: as it stands, and with a
+; '*' added, so '*windows-x64*' also takes an artifact that ends up as
+; 'windows-x64.zip'. Right-click a row's source for the runs of this workflow -
+; a section that reported no new artifacts has the same menu on its name.
 ; 'branch' offers only the runs of one branch ('main', 'develop', ...).
 ; Empty - the default - reads every branch.
 branch = main

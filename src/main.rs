@@ -56,6 +56,20 @@ pub(crate) struct PendingFile {
     published_at: Option<DateTime<Utc>>,
     json_accept: bool,
     destination: String,
+    /// Take this file over what already sits at the destination. Set on the
+    /// rows a version pick moved - a source's right-click run menu, or its
+    /// dropdown. The pick names the build that belongs at the path, and that
+    /// name is the one the file already there wears, so without this a pick
+    /// whose file is on disk would download nothing. A row no pick moved keeps
+    /// the plain rule, and `forces` says what a pick's word is worth.
+    overwrite: bool,
+}
+
+/// Whether a file goes to its destination over a file already there. The
+/// command line's `-f` says so for every file; a version pick in the GUI says
+/// it for the rows it moved.
+fn forces(file: &PendingFile, options: &Options) -> bool {
+    options.force || file.overwrite
 }
 
 /// One artifact's versions across the last N releases (or workflow runs),
@@ -1026,6 +1040,7 @@ fn group_release_versions(
                 published_at: release.published_at,
                 json_accept: false,
                 destination: String::new(),
+                overwrite: false,
             };
             apply_names(source, &mut file);
             push_version(&mut order, &mut groups, file);
@@ -1046,7 +1061,9 @@ fn group_run_versions(
             if artifact.expired || artifact.archive_download_url.is_empty() {
                 continue;
             }
-            if !source.filters.is_empty() && !glob::matches_any(&artifact.name, &source.filters) {
+            // The run menu and the dropdown list the artifacts the source's
+            // filters accept, artifact name and file name both.
+            if !source.filters.is_empty() && !glob::matches_artifact(&artifact.name, &source.filters) {
                 continue;
             }
             let name = if artifact.name.to_lowercase().ends_with(".zip") {
@@ -1070,6 +1087,7 @@ fn group_run_versions(
                 published_at: run.created_at,
                 json_accept: true,
                 destination: String::new(),
+                overwrite: false,
             };
             apply_names(source, &mut file);
             push_version(&mut order, &mut groups, file);
@@ -1132,6 +1150,10 @@ async fn download_pending(
         }
 
         let destination = file.destination.clone();
+        // A row a version pick moved replaces what is at its destination; a row
+        // the check put there keeps the older rule of skipping a file of the
+        // right size. `-f` says so for both.
+        let force = forces(file, options);
 
         if options.dry_run {
             let size = match file.size {
@@ -1149,7 +1171,7 @@ async fn download_pending(
             total
         ));
         let downloaded = match http
-            .download(&file.url, token, &destination, file.size, options.force, file.json_accept, cancel)
+            .download(&file.url, token, &destination, file.size, force, file.json_accept, cancel)
             .await
         {
             Ok(done) => done,
@@ -1210,7 +1232,7 @@ async fn download_pending(
                     // Unzipping a big archive is the longer half of the wait, so
                     // the row says so while it runs.
                     report.report(file, WorkState::Extracting);
-                    zip_handler::extract(&destination, extract, options.force)?;
+                    zip_handler::extract(&destination, extract, force)?;
                     if !extract.keep_zip {
                         let _ = std::fs::remove_file(&destination);
                         log::detail("archive removed (keep_zip = false)");
@@ -1297,7 +1319,10 @@ async fn resolve_actions(
             if artifact.expired {
                 continue;
             }
-            if !source.filters.is_empty() && !glob::matches_any(&artifact.name, &source.filters) {
+            // The filter is read against the artifact and the file it becomes:
+            // GitHub hands out an artifact as a zip named after it, so
+            // `*.zip` and a bare `dmdext` both reach the artifact `dmdext`.
+            if !source.filters.is_empty() && !glob::matches_artifact(&artifact.name, &source.filters) {
                 continue;
             }
             let name = if artifact
@@ -1328,6 +1353,7 @@ async fn resolve_actions(
                 published_at: run.created_at,
                 json_accept: true,
                 destination: String::new(),
+                overwrite: false,
             });
         }
     }
@@ -1388,6 +1414,7 @@ async fn resolve_github(
                 published_at: release.published_at,
                 json_accept: false,
                 destination: String::new(),
+                overwrite: false,
             });
         }
     }
@@ -1420,6 +1447,7 @@ fn resolve_urls(source: &SourceConfig) -> (Vec<PendingFile>, String) {
             published_at: None,
             json_accept: false,
             destination: String::new(),
+            overwrite: false,
         });
     }
     let summary = format!("matched {} url(s)", files.len());
@@ -1765,6 +1793,7 @@ mod tests {
             published_at: None,
             json_accept: false,
             destination: String::new(),
+            overwrite: false,
         };
         apply_names(&source, &mut file);
         // Only the last path segment survives, and path-hostile characters
@@ -1789,6 +1818,37 @@ mod tests {
             file.destination,
             Path::new("out").join(sanitized).to_string_lossy()
         );
+    }
+
+    #[test]
+    fn a_version_pick_forces_only_its_own_rows() {
+        let source = source(SourceKind::Actions, false);
+        let mut options = Options::default();
+        let mut file = PendingFile {
+            source_name: "demo".to_string(),
+            url: "https://download.invalid/x".to_string(),
+            link_url: String::new(),
+            file_name: "dmdext.zip".to_string(),
+            group_key: "dmdext".to_string(),
+            version_label: "run #40".to_string(),
+            size: Some(1024),
+            release_tag: "40".to_string(),
+            changelog: String::new(),
+            published_at: None,
+            json_accept: false,
+            destination: String::new(),
+            overwrite: false,
+        };
+        apply_names(&source, &mut file);
+        // The row the check put there: a file of the right size stays skippable.
+        assert!(!forces(&file, &options));
+        // The row a version pick moved: its bytes belong at that path.
+        file.overwrite = true;
+        assert!(forces(&file, &options));
+        // `-f` says so for every row, moved or not.
+        file.overwrite = false;
+        options.force = true;
+        assert!(forces(&file, &options));
     }
 
     #[test]
@@ -2014,6 +2074,7 @@ mod tests {
             published_at: None,
             json_accept: false,
             destination: String::new(),
+            overwrite: false,
         };
         apply_names(&source, &mut versioned);
         assert_eq!(

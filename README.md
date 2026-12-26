@@ -504,7 +504,7 @@ key with no field is ignored, so an older file loads unchanged.
 | --- | --- | --- |
 | `type` | *(required)* | `github` or `url` |
 | `out` | `out_dir` | Download directory for this source |
-| `filters` | *(all)* | Comma-separated globs matched against the file name; a glob prefixed with `!` excludes matches |
+| `filters` | *(all)* | Comma-separated globs matched against the file name; a glob prefixed with `!` excludes matches. For actions sources every glob also reads with a `*` added, so `*.zip` and `dmdext` both take the artifact `dmdext` (see [`type = actions`](#type--actions)) |
 | `changelog` | `false` | Write the release description to `<artifact>.txt` next to each downloaded file (github sources) |
 | `version_suffix` | `false` | Rename downloads to `<stem>-<tag><ext>` so same-name artifacts keep one file per version (release tag, or run number for actions) |
 | `releases` | `10` | Number of recent releases, or workflow runs, offered in the `--gui` version dropdown. Overrides `[general] releases` for this source |
@@ -543,8 +543,11 @@ has to be a classic token — `public_repo` is the smallest scope that works (se
 [Authentication](#authentication)). Each run contributes its artifacts; `filters`
 match the **artifact name**, and the downloaded file is
 that name plus `.zip` when it does not already end in `.zip` — GitHub hands out an
-artifact as a zip named after it. Expired artifacts are skipped. The timestamp a
-file's freshness is judged by is the run's creation date.
+artifact as a zip named after it. Because the name and the file differ by that
+extension, each pattern of an actions source is also read with a `*` added to it,
+so `*.zip` matches the artifact `dmdext` (it arrives as `dmdext.zip`) and a `!`
+pattern excludes on both sides of the extension. Expired artifacts are skipped.
+The timestamp a file's freshness is judged by is the run's creation date.
 
 ```ini
 [saishin_builds]
@@ -836,6 +839,50 @@ The window lists versions only for the artifacts it already knows about, so
 the extra GitHub calls are made on this path alone: the newest `releases`
 releases, or `releases` workflow runs with their artifacts, fetched in
 parallel while the list is being built. CLI runs never make them.
+
+### Right-clicking a workflow's runs
+
+The version dropdown only reaches the runs of an artifact the list already
+carries a row for, and a row appears only for a file that is new. Right-click
+the **source** cell of a row — or the name of a source in the "no new
+artifacts" list — and a menu lists the recent runs of that source's workflow,
+newest first, with the number of the source's files each run carries. Picking
+one makes that run the source's rows: every row of the source whose artifact
+the run produced is switched to that run's file, and a file of the run that
+was up to date — so never became a row — is added as one, checked. The rows
+of other sources are left alone.
+
+The menu needs no extra calls: it is built from the runs the version dropdown
+already fetched, which is why a source that reported nothing new has runs to
+offer too. A source whose workflow produced no run in the `releases` window
+gets no menu, and `type = github` and `type = url` sources get none — their
+versions are releases and files, not runs.
+
+`filters` apply to the menu's runs, widened by a `*` at the end of every
+pattern, so a filter reaches an artifact's name and the file it becomes on
+either side of the `.zip` GitHub's artifact zip gains: `*.zip` takes the
+artifact `dmdext`, which arrives as `dmdext.zip`, and `dmdext` takes it as
+well. A `!` pattern widens the same way, so an exclusion stays as sharp as the
+include it sits beside. The widening applies to an actions source's rows
+everywhere, not only in the menu.
+
+An older run's file lands at the destination the source's keys give it, which
+is usually the name a newer run's file already occupies. A row a pick moved —
+from the run menu or from the dropdown — is therefore told to replace what sits
+at its destination: naming the version to download is the reason for putting
+that version's bytes there, and the file already there, of the right size, is
+one a plain download calls up to date and skips. The rule belongs to the rows
+the pick moved and to nothing else. A row left on the version it showed keeps
+the skip, which is what lets a stopped run resume its rows from where they
+stopped, and a CLI run never moves a row, so `-f` / `--force` stays the only
+way to replace a file from the command line. A picked file that is extracted
+replaces the files it wrote, as leaving them as the newer version's would mean
+not getting the version that was asked for. A pick also throws out the
+half written `.part` pieces lying at the paths it takes over: those are the
+bytes of a build the pick did not name, and a transfer resuming from them
+would put them at the front of the file that was asked for. A source with
+`version_suffix = true` names each version its own file, and there every pick
+lands on its own path — the pieces of the version being left stay resumable.
 
 ---
 
