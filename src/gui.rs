@@ -440,19 +440,21 @@ fn release_menu(ui: &mut egui::Ui, offers: &[ReleaseOffer], picked: &str) -> Opt
     chosen
 }
 
-/// The releases every actions source offers, by lower-cased section name. The
-/// version map is keyed by (source, artifact), so a source's groups are gathered
-/// and read across the artifacts instead of down one of them, which is what
-/// turns a list of assets into a list of releases.
+/// The releases every source with a repository offers, by lower-cased section
+/// name. The version map is keyed by (source, artifact), so a source's groups
+/// are gathered and read across the artifacts instead of down one of them,
+/// which is what turns a list of assets into a list of releases.
+///
+/// A `github` source is included with an `actions` one: both name a repository,
+/// and a `github` source is the common reason a source reports nothing new at
+/// all - its newest release is already on disk, which is exactly the source a
+/// right-click is asked of. A `url` source names no repository, so it is out.
 fn releases_of_sources(
     sources: &[SourceConfig],
     offered: &HashMap<(String, String), Vec<PendingFile>>,
 ) -> HashMap<String, Vec<ReleaseOffer>> {
     let mut menus: HashMap<String, Vec<ReleaseOffer>> = HashMap::new();
-    for source in sources
-        .iter()
-        .filter(|source| source.kind == SourceKind::Actions)
-    {
+    for source in sources.iter().filter(|source| source.kind != SourceKind::Url) {
         let groups: Vec<Vec<PendingFile>> = offered
             .iter()
             .filter(|((name, _), _)| name.eq_ignore_ascii_case(&source.name))
@@ -464,6 +466,38 @@ fn releases_of_sources(
         }
     }
     menus
+}
+
+/// The web page of the repository a source names, as far as it names one: the
+/// address bar of the source's own project. A `url` source has no repository,
+/// and a section whose `owner` or `repo` was left out has none either, so both
+/// answer with nothing.
+fn repository_url(sources: &[SourceConfig], config: &AppConfig, name: &str) -> Option<String> {
+    let source = sources.iter().find(|source| source.name.eq_ignore_ascii_case(name))?;
+    if source.kind == SourceKind::Url
+        || source.owner.trim().is_empty()
+        || source.repo.trim().is_empty()
+    {
+        return None;
+    }
+    Some(format!(
+        "{}/{}/{}",
+        crate::github_web_base(config),
+        source.owner.trim(),
+        source.repo.trim()
+    ))
+}
+
+/// What a source's name says about the pointer: the releases a right-click
+/// brings up, where the source has them, and the page a press opens, where it
+/// names a repository. A source with neither answers with no words at all.
+fn source_name_tip(has_offers: bool, names_repo: bool) -> Option<&'static str> {
+    match (has_offers, names_repo) {
+        (true, true) => Some("Right-click for this repository's releases. Press to open its page."),
+        (true, false) => Some("Right-click for this repository's releases."),
+        (false, true) => Some("Press this name to open the repository's page."),
+        (false, false) => None,
+    }
 }
 
 /// Applies the version picked in a family dropdown to every row of it, so the
@@ -1498,19 +1532,44 @@ impl SelectionApp {
                     .get(&name.to_lowercase())
                     .filter(|offers| !offers.is_empty())
                     .cloned();
-                let label = ui.add(egui::Label::new(section.name.clone()).sense(egui::Sense::click()));
-                // Only an actions source has releases to show, so only there
-                // does the name say a right-click answers.
-                let label = if offers.is_some() {
-                    label.on_hover_text("Right-click for the releases of this source's repository.")
-                } else {
-                    label
+                // The name and the note about it are one label, so the whole
+                // line answers the pointer. Set the note down beside the name as
+                // its own widget, and only the name - some thirty points of it -
+                // senses the click, while the words that tell you to right-click
+                // sit on dead text beside it. A label is asked to take the width
+                // it needs, and a click is sensed across all of it.
+                let note = match &offers {
+                    Some(_) => "  no new artifacts - right-click for releases",
+                    None => "  no new artifacts",
                 };
-                ui.weak(if offers.is_some() {
-                    "no new artifacts - right-click for releases"
-                } else {
-                    "no new artifacts"
-                });
+                let repo = repository_url(&self.job.sources, &self.job.config, &name);
+                let mut line = egui::text::LayoutJob::default();
+                egui::RichText::new(section.name.clone()).append_to(
+                    &mut line,
+                    ui.style(),
+                    egui::FontSelection::Default,
+                    egui::Align::Center,
+                );
+                egui::RichText::new(note).weak().append_to(
+                    &mut line,
+                    ui.style(),
+                    egui::FontSelection::Default,
+                    egui::Align::Center,
+                );
+                let label = ui.add(egui::Label::new(line).sense(egui::Sense::click()));
+                // Only a source with releases to show says what a right-click
+                // answers, and a source naming a repository says what a press
+                // opens.
+                let tip = source_name_tip(offers.is_some(), repo.is_some());
+                let label = match tip {
+                    Some(tip) => label.on_hover_text(tip),
+                    None => label,
+                };
+                if label.clicked() {
+                    if let Some(url) = repo {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
                 if let Some(offers) = offers {
                     // The popup's own closure runs only while the menu is open,
                     // which is what keeps the release list from being built per
@@ -2458,6 +2517,9 @@ impl App for SelectionApp {
                     // The menus are read-only while the rows are being drawn, so
                     // the list comes along as one shared reference.
                     let releases = Arc::clone(&self.releases);
+                    // A press on a source name opens its repository's page, and
+                    // the name's repository lives in the job the rows came from.
+                    let job = Arc::clone(&self.job);
                     // The marks ride the first row of each source only: the
                     // rows of one source stand under one section, and the
                     // marks above its name answer for all of them.
@@ -2538,28 +2600,57 @@ impl App for SelectionApp {
                                             // source width: a truncating label
                                             // asks for as little as it can get
                                             // away with, and a grid column that
-                                            // follows it would collapse.
-                                            let label = ui.add_sized(
+                                            // follows it would collapse. The
+                                            // cell, not the text, takes the
+                                            // pointer: a label's own rect is
+                                            // only as wide as the glyphs in it,
+                                            // so a name of six letters would
+                                            // answer a click across thirty
+                                            // points of a column that is five
+                                            // times that. Nothing is selectable
+                                            // here - selecting a source's name
+                                            // is nobody's aim, and a selectable
+                                            // label senses the pointer over its
+                                            // text and would swallow the click
+                                            // the cell is meant to answer.
+                                            let (cell, name_cell) = ui.allocate_at_least(
                                                 egui::vec2(ROW_SOURCE_WIDTH, ROW_CELL_HEIGHT),
+                                                egui::Sense::click(),
+                                            );
+                                            ui.put(
+                                                cell,
                                                 egui::Label::new(name.clone())
-                                                    .sense(egui::Sense::click())
+                                                    .selectable(false)
+                                                    .halign(egui::Align::LEFT)
                                                     .truncate()
                                                     .show_tooltip_when_elided(true),
                                             );
-                                            // Only an actions source has releases
-                                            // to show, so only there does the cell
-                                            // say a right-click answers.
-                                            let label = if offers.is_some() {
-                                                label.on_hover_text("Right-click for the releases of this source's repository.")
-                                            } else {
-                                                label
+                                            // Only a source with releases to
+                                            // show says what a right-click
+                                            // answers, and only one naming a
+                                            // repository what a press opens.
+                                            let repo = repository_url(
+                                                &job.sources,
+                                                &job.config,
+                                                &name,
+                                            );
+                                            let tip =
+                                                source_name_tip(offers.is_some(), repo.is_some());
+                                            let name_cell = match tip {
+                                                Some(tip) => name_cell.on_hover_text(tip),
+                                                None => name_cell,
                                             };
+                                            if name_cell.clicked() {
+                                                if let Some(url) = repo {
+                                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                                }
+                                            }
                                             if let Some(offers) = offers {
                                                 // The menu's closure runs only
                                                 // while the menu is open, so a
                                                 // long release list is not measured
                                                 // on every frame.
-                                                egui::Popup::context_menu(&label).show(|ui| {
+                                                egui::Popup::context_menu(&name_cell).show(|ui| {
                                                     if let Some(chosen) = release_menu(ui, &offers, &shown) {
                                                         row_action =
                                                             Some(RowAction::Release(name.clone(), chosen));
@@ -2935,6 +3026,165 @@ mod tests {
         ConfigModel { path: String::new(), header: String::new(), sources: Vec::new() }
     }
 
+    /// The config a window is drawn with: the public api, so a source's page
+    /// reads as github.com's, and nothing else at its default.
+    fn menu_config() -> AppConfig {
+        AppConfig {
+            base_directory: String::new(),
+            default_out_dir: String::new(),
+            github_api_url: "https://api.github.com".to_string(),
+            keyring_service: "saishin".to_string(),
+            window_centered: false,
+            close_on_finish: false,
+            gui: crate::config::GuiMode::Off,
+            releases: 10,
+            sources: Vec::new(),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // The window, drawn with no display.
+    //
+    // egui's input loop runs on its own: hand it the events a hand on a mouse
+    // sends and it reports what it drew. What it drew is read from the
+    // accessibility tree, which names every widget it exposes and says where,
+    // so a test can find the source cell of a row, right-click it, and ask
+    // whether the menu arrived - and where. A click on a menu's row is a click
+    // on a rect, and the rows the window ends up with is the answer.
+    // ---------------------------------------------------------------------
+
+    /// One thing the window showed, as the accessibility tree named it, and the
+    /// rect it took. `rect` is the whole reason to read the tree at all: a
+    /// menu that exists only off screen is a menu nobody can read.
+    #[derive(Debug, Clone)]
+    struct Mark {
+        name: String,
+        rect: egui::Rect,
+    }
+
+    impl Mark {
+        /// The name the tree gives this node: a button is named by its label,
+        /// a plain text by its value, a menu by the name it was given.
+        fn named(node: &egui::accesskit::Node) -> Option<String> {
+            node.label()
+                .or(node.value())
+                .or(node.description())
+                .map(|name| name.to_string())
+        }
+    }
+
+    struct Window {
+        ctx: egui::Context,
+        app: SelectionApp,
+        time: f64,
+        /// What the last frame produced: the tree, and the urls it asked for.
+        last: Option<egui::FullOutput>,
+    }
+
+    impl Window {
+        fn new(app: SelectionApp) -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            Self { ctx, app, time: 0.0, last: None }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WINDOW_WIDTH, WINDOW_HEIGHT),
+                )),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            };
+            self.time += 1.0 / 60.0;
+            let mut frame = eframe::Frame::_new_kittest();
+            let ctx = self.ctx.clone();
+            let out = ctx.run_ui(input, |ui| self.app.ui(ui, &mut frame));
+            // Nothing tessellates the shapes here, so the texture work egui
+            // hands out has no one to take it; say it is spent, as a renderer
+            // that painted it would.
+            let mut out = out;
+            out.textures_delta.clear();
+            out.shapes.clear();
+            self.last = Some(out);
+        }
+
+        fn idle(&mut self) {
+            self.frame(Vec::new());
+        }
+
+        /// Every named node of the last frame.
+        fn marks(&self) -> Vec<Mark> {
+            let Some(update) = self
+                .last
+                .as_ref()
+                .and_then(|out| out.platform_output.accesskit_update.as_ref())
+            else {
+                return Vec::new();
+            };
+            update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    let name = Mark::named(node)?;
+                    let b = node.bounds()?;
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    );
+                    Some(Mark { name, rect })
+                })
+                .collect()
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.marks().iter().any(|mark| mark.name == name)
+        }
+
+        /// A right-click at `pos`, as the OS sends it: a press in one frame,
+        /// the release in the next.
+        fn right_click(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(pos, egui::PointerButton::Secondary, true)]);
+            self.frame(vec![button(pos, egui::PointerButton::Secondary, false)]);
+        }
+
+        /// A left-click at `pos`, sent the same way.
+        fn left_click(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(pos, egui::PointerButton::Primary, true)]);
+            self.frame(vec![button(pos, egui::PointerButton::Primary, false)]);
+        }
+
+        /// The urls the last frame asked the OS to open, in order.
+        fn opened(&self) -> Vec<String> {
+            self.last
+                .as_ref()
+                .map(|out| {
+                    out.platform_output
+                        .commands
+                        .iter()
+                        .filter_map(|command| match command {
+                            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
     /// One file of one workflow run: the label is the run's number, and the date
     /// is what the menu's order is built on.
     fn run_file(source: &str, group: &str, run: &str, day: i64) -> PendingFile {
@@ -2956,11 +3206,13 @@ mod tests {
         }
     }
 
-    /// One asset of one GitHub release: the label is the release's tag, and it
-    /// says where it came from, which is all the right-click menu reads.
+    /// One asset of one GitHub release: the label is the release's tag, it says
+    /// where it came from, which is all the right-click menu reads, and its link
+    /// is the release's page, the way the rows the check builds are made.
     fn release_file(source: &str, group: &str, tag: &str, day: i64) -> PendingFile {
         PendingFile {
             from_release: true,
+            link_url: format!("https://example.invalid/{source}/releases/tag/{tag}"),
             ..run_file(source, group, tag, day)
         }
     }
@@ -3058,14 +3310,16 @@ mod tests {
         }
     }
 
-    /// **The menu exists for every actions source whose repository published
-    /// releases**, which is the whole of "even for those who say there is no new
-    /// artifacts": the version groups are built for all of them, and the check's
-    /// verdict on newness has nothing to do with what the menu can offer. A
-    /// `type = github` source is not one of them: its dropdown is its releases
-    /// already, so a menu over them would repeat it.
+    /// **The menu exists for every source that names a repository and whose
+    /// repository published releases**, which is the whole of "even for those who
+    /// say there is no new artifacts": the version groups are built for all of
+    /// them, and the check's verdict on newness has nothing to do with what the
+    /// menu can offer. A `type = github` source is one of them: it is the common
+    /// reason a source reports nothing at all - its newest release is already on
+    /// disk - so it is the source a right-click gets asked of. A `type = url`
+    /// source names no repository, so there is nothing to list.
     #[test]
-    fn only_actions_sources_get_a_release_menu() {
+    fn every_source_with_a_repository_gets_a_release_menu() {
         let sources: Vec<SourceConfig> = vec![
             menu_source("Builds", SourceKind::Actions),
             menu_source("quiet", SourceKind::Actions),
@@ -3093,16 +3347,55 @@ mod tests {
         // A url source's files name no release, and its kind has no repository.
         offered.insert(("plain".to_string(), "app".to_string()), vec![release_file("plain", "app", "v2", 2000)]);
         let menus = releases_of_sources(&sources, &offered);
-        // The key is lower case, so a row's name finds it whatever the section
+        // The keys are lower case, so a row's name finds one whatever the section
         // spelled it as.
-        assert_eq!(menus.keys().cloned().collect::<Vec<String>>(), vec!["builds".to_string()]);
+        let mut keys: Vec<String> = menus.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["builds", "published"]);
         assert_eq!(menus["builds"].len(), 1);
-        // A source with releases only in its groups, a github source, and a url
-        // source are out: the menu is the actions source's repository's, and only
-        // that.
-        assert!(!menus.contains_key("quiet"));
-        assert!(!menus.contains_key("published"));
-        assert!(!menus.contains_key("plain"));
+        // A source whose groups carry no release has no menu to open, a github
+        // source's releases are the menu's, and a url source is out for want of
+        // a repository.
+        assert!(!menus.contains_key("quiet"), "no release, no menu");
+        assert_eq!(menus["published"][0].label, "v2");
+        assert!(!menus.contains_key("plain"), "a url source names no repository");
+    }
+
+    /// A name answers a press with the repository's page.** The rows' links
+    /// reach one release, and the section names the repository they all came
+    /// from; a press on the source's name is the way to that. A `type = url`
+    /// source has no repository, and a source whose section left `repo` out has
+    /// none either, so those names open nothing.
+    #[test]
+    fn a_press_opens_the_repository_of_a_source_that_names_one() {
+        let mut nameless = menu_source("vague", SourceKind::GitHub);
+        nameless.repo = " ".to_string();
+        let sources = vec![
+            menu_source("Builds", SourceKind::Actions),
+            menu_source("plain", SourceKind::Url),
+            nameless.clone(),
+            menu_source("internal", SourceKind::Actions),
+        ];
+        // The lookup ignores case: a row is named as the section spelled it.
+        assert_eq!(
+            repository_url(&sources, &menu_config(), "BUILDS").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+        assert_eq!(repository_url(&sources, &menu_config(), "plain"), None);
+        assert_eq!(repository_url(&sources, &menu_config(), "vague"), None, "no repo to name");
+        assert_eq!(repository_url(&sources, &menu_config(), "elsewhere"), None, "no such section");
+        // A server's page sits under the same host its api answers on, and the
+        // public api's host names the public site.
+        let mut enterprise = menu_config();
+        enterprise.github_api_url = "https://ghe.example.com/api/v3".to_string();
+        assert_eq!(
+            repository_url(&sources, &enterprise, "internal").as_deref(),
+            Some("https://ghe.example.com/owner/repo")
+        );
+        assert_eq!(
+            repository_url(&sources, &menu_config(), "internal").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
     }
 
     /// **A pick says itself in the rows it moved.** The menu marks the release
@@ -3631,5 +3924,257 @@ mod tests {
     #[test]
     fn the_header_word_is_the_apps_name() {
         assert_eq!(HEADER_WORD.chars().count(), 2);
+    }
+
+    // -----------------------------------------------------------------
+    // The window drawn with no display: what a hand on a mouse answers.
+    // -----------------------------------------------------------------
+
+    /// One actions source with a repository, as the ini would spell it.
+    fn repo_source(name: &str) -> SourceConfig {
+        let mut source = menu_source(name, SourceKind::Actions);
+        source.owner = "acme".to_string();
+        source.repo = "widgets".to_string();
+        source
+    }
+
+    /// The whole window, drawn with no display: two rows from `builds`, one of
+    /// its workflow runs and one of its releases, nothing new from `quiet`, and
+    /// releases both sources can offer. The quiet source is a `github` one, as
+    /// most of a real file's quiet sources are: its releases are the reason it
+    /// is quiet, its newest release is already on disk.
+    fn menu_window() -> Window {
+        let entries = vec![
+            run_file("builds", "dmdext", "42", 5000),
+            release_file("builds", "dmdserver", "v2", 2000),
+        ];
+        let mut offered: HashMap<(String, String), Vec<PendingFile>> = HashMap::new();
+        offered.insert(
+            ("builds".to_string(), "dmdext".to_string()),
+            vec![
+                run_file("builds", "dmdext", "42", 5000),
+                release_file("builds", "dmdext", "v2", 2000),
+            ],
+        );
+        offered.insert(
+            ("quiet".to_string(), "dmdext.zip".to_string()),
+            vec![
+                release_file("quiet", "dmdext.zip", "v9", 3000),
+                release_file("quiet", "dmdext.zip", "v2", 2000),
+            ],
+        );
+        let mut plain = menu_source("plain", SourceKind::Url);
+        plain.urls = vec!["https://example.invalid/plain.zip".to_string()];
+        // The quiet source is a `type = github` one: that kind is the source
+        // that goes quiet, because its newest release is what the check found
+        // already on disk.
+        let mut quiet = menu_source("quiet", SourceKind::GitHub);
+        quiet.owner = "acme".to_string();
+        quiet.repo = "widgets".to_string();
+        let job = Arc::new(GuiJob {
+            sources: vec![
+                repo_source("builds"),
+                quiet,
+                plain,
+            ],
+            config: menu_config(),
+            token: None,
+            options: Options::default(),
+        });
+        let model = ConfigModel {
+            path: String::new(),
+            header: String::new(),
+            sources: vec![
+                EditableSource { name: "builds".to_string(), pairs: Vec::new() },
+                EditableSource { name: "quiet".to_string(), pairs: Vec::new() },
+                EditableSource { name: "plain".to_string(), pairs: Vec::new() },
+            ],
+        };
+        Window::new(SelectionApp::new(
+            entries,
+            offered,
+            job,
+            Arc::new(GuiResult { updated: Mutex::new(Vec::new()) }),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(GuiProgress {
+                phase: Phase::Selecting,
+                done: 0,
+                total: 0,
+                message: String::new(),
+                heading: String::new(),
+                rows: Vec::new(),
+                partials: Vec::new(),
+                answer: String::new(),
+            })),
+            Arc::new(Mutex::new(LoadState::Working)),
+            model,
+            false,
+            false,
+        ))
+    }
+
+    /// **A right-click on a source that reported nothing new answers with its
+    /// releases.** The list under the table is where such a source stands, and
+    /// the line there says "right-click for releases", so the click has to
+    /// answer where those words are: a source whose row of text is thirty points
+    /// of name, with the rest of the line dead, fails every user who obeys the
+    /// words. A `type = github` source is the common case, because a github
+    /// source goes quiet the moment its newest release lands on disk.
+    #[test]
+    fn a_right_click_on_a_quiet_source_lists_its_releases() {
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let line = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name.starts_with("quiet"))
+            .expect("the quiet source stands under the table");
+        assert!(
+            line.rect.width() > 200.0,
+            "the name and the words beside it are one target, not the name alone: {line:?}"
+        );
+        // A right-click on the words, where a reader's pointer is: the middle of
+        // the line, well past the name alone.
+        let words = egui::pos2(line.rect.min.x + 200.0, line.rect.center().y);
+        assert!(words.x > 200.0, "the click is over the words, not the name");
+        window.right_click(words);
+        window.idle();
+        assert!(window.has("v9") && window.has("v2"), "the repository's releases are listed");
+
+        // Picking one brings the release's files in as rows, which is the whole
+        // point: the check offered none of them, so the menu is the only way to
+        // them.
+        let v9 = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name == "v9")
+            .expect("a release to pick");
+        window.left_click(v9.rect.center());
+        let rows: Vec<String> = window
+            .app
+            .entries
+            .iter()
+            .filter(|entry| entry.file.source_name == "quiet")
+            .map(|entry| entry.file.version_label.clone())
+            .collect();
+        assert_eq!(rows, ["v9"], "the picked release became the source's row");
+        let row = window
+            .app
+            .entries
+            .iter()
+            .find(|entry| entry.file.source_name == "quiet")
+            .expect("the row");
+        assert!(row.selected, "a row a pick brought in is a row to download");
+        assert!(row.file.overwrite, "its bytes replace what is on disk");
+    }
+
+    /// **A row's source cell answers a right-click across the whole cell**, not
+    /// only across the drawn name. The cell is a fixed width, and a source named
+    /// "builds" fills a third of it, so a pointer resting in the empty space of
+    /// the column - where a reader aims at a column - has to open the menu too.
+    #[test]
+    fn a_right_click_on_the_wide_end_of_a_source_cell_lists_its_releases() {
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let name = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name == "builds")
+            .expect("the row's source cell");
+        for dx in [5.0, 75.0, 145.0] {
+            let far = egui::pos2(name.rect.min.x + dx, name.rect.center().y);
+            assert!(
+                far.x < name.rect.max.x,
+                "the click stays inside the cell's own width"
+            );
+            let mut probe = menu_window();
+            probe.idle();
+            probe.idle();
+            probe.right_click(far);
+            probe.idle();
+            assert!(
+                probe.has("v2"),
+                "a right-click {dx} points into the cell listed the releases: {name:?}"
+            );
+        }
+    }
+
+    /// **A press on a source's name opens the repository's page.** The rows'
+    /// links reach one release each; the name is the handle on where all of them
+    /// came from. A source naming no repository - a `type = url` section - opens
+    /// nothing, and the right-click is untouched by the press.
+    #[test]
+    fn a_press_on_a_source_name_opens_its_repository() {
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let marks = window.marks();
+        let cell = marks
+            .iter()
+            .find(|mark| mark.name == "builds")
+            .expect("the row's source cell");
+        window.left_click(cell.rect.center());
+        assert_eq!(window.opened(), ["https://github.com/acme/widgets"]);
+
+        // The quiet list answers a press the same way.
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let line = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name.starts_with("quiet"))
+            .expect("the quiet source");
+        window.left_click(line.rect.center());
+        assert_eq!(window.opened(), ["https://github.com/acme/widgets"]);
+
+        // A url source names no repository, so its name opens nothing.
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let plain = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name.starts_with("plain"))
+            .expect("the url source");
+        window.left_click(plain.rect.center());
+        assert_eq!(window.opened(), Vec::<String>::new());
+    }
+
+    /// **A press on a row's file link opens that release's page**, and a workflow
+    /// run's file opens the run's page. The link's url is built with the row, and
+    /// egui asks the OS for a browser by itself; the app has to hand the request
+    /// over, which is what eframe's `links` feature is for. Without it egui-winit
+    /// logs that the feature is off and drops the request, so a click does
+    /// nothing at all - a link that goes nowhere looks like a broken row.
+    #[test]
+    fn a_press_on_a_file_link_opens_the_page_of_its_release_or_run() {
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let link = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name == "dmdext.zip")
+            .expect("the row's file link");
+        window.left_click(link.rect.center());
+        assert_eq!(window.opened(), ["https://example.invalid/builds/actions/runs/42"]);
+
+        // A row carrying a release asset reaches that release's page.
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let link = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name == "dmdserver.zip")
+            .expect("the release row's file link");
+        window.left_click(link.rect.center());
+        assert_eq!(
+            window.opened(),
+            ["https://example.invalid/builds/releases/tag/v2"]
+        );
     }
 }

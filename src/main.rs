@@ -1341,7 +1341,7 @@ async fn is_new_artifact(
     true
 }
 
-fn github_web_base(config: &AppConfig) -> String {
+pub(crate) fn github_web_base(config: &AppConfig) -> String {
     match url::Url::parse(&config.github_api_url) {
         Err(_) => "https://github.com".to_string(),
         Ok(parsed) => {

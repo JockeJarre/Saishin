@@ -61,6 +61,9 @@ filters = *.zip
 out = ./builds/release
 changelog = true
 ; version_suffix = true
+; --gui: press this source's name to open the repository's page, right-click it
+; for its releases. A source that reported no new artifacts answers both from
+; the line it stands on under the table.
 
 ; Uncomment to unpack what was downloaded.
 ; extract = *

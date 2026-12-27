@@ -59,6 +59,10 @@ eframe = { version = "0.38", default-features = false, features = [
     # starts empty, and Ctrl+V in a text field does nothing at all - which
     # is invisible until someone tries to paste a path into the editor.
     "clipboard",
+    # Handing a url to the OS browser. Off, egui-winit logs 'Cannot open url -
+    # feature "links" not enabled' and drops the request, so clicking a row's
+    # file link - the release page, the run page - opens nothing.
+    "links",
 ] }
 # Cargo cannot enable features of a transitive dependency, so eframe's
 # `winit/default` is re-declared here: the same list winit ships as default.

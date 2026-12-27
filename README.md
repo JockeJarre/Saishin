@@ -846,21 +846,29 @@ CLI runs never make them.
 
 The version dropdown only reaches an artifact the list already carries a row
 for, and a row appears only for a file that is new. Right-click the **source**
-cell of a row — or the name of a source in the "no new artifacts" list — and a
-menu lists the recent releases of that source's repository, newest first, with
-the number of the source's files each release carries. Picking one makes that
-release the source's rows: every row of the source whose artifact the release
-published is switched to that release's asset, and an asset of the release that
-was up to date — so never became a row — is added as one, checked. The rows of
-other sources are left alone.
+cell of a row — the whole cell answers, not only the drawn name — or the line of
+a source in the "no new artifacts" list, and a menu lists the recent releases of
+that source's repository, newest first, with the number of the source's files
+each release carries. Picking one makes that release the source's rows: every
+row of the source whose artifact the release published is switched to that
+release's asset, and an asset of the release that was up to date — so never
+became a row — is added as one, checked. The rows of other sources are left
+alone.
 
 A source that reported nothing new is the case the menu was built for: its
 repository's releases are in the version groups even when none of them became a
 row. The menu is built from what the version dropdown already fetched, so it
-needs no calls of its own. A source whose repository published no release in
-the `releases` window gets no menu, and `type = github` and `type = url`
-sources get none: a github source's dropdown is its releases already, and a
-`url` source names no repository.
+needs no calls of its own. Every source naming a repository answers a
+right-click, so both `type = github` and `type = actions` sections have a menu —
+a github source is the common one that reports nothing new, because its newest
+release is already on disk. A source whose repository published no release in
+the `releases` window gets no menu, and a `type = url` section gets none: it
+names no repository.
+
+Pressing a source's name opens its repository's page in the browser, in the
+table and in the "no new artifacts" list alike, and a file's hyperlink opens the
+page of the release, workflow run, or source page that file came from. A
+`type = url` section names no repository, so its source name opens nothing.
 
 The source's `filters` decide which of a release's assets the source's rows can
 offer, widened by a `*` at the end of every pattern: `dmdext` takes the asset
