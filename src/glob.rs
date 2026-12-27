@@ -103,8 +103,9 @@ fn widen(patterns: &[String]) -> Vec<String> {
 /// zip gains: `*.zip` takes the artifact `dmdext` (it arrives as
 /// `dmdext.zip`), and `dmdext.zip` takes the artifact `dmdext` as well.
 ///
-/// Used by the right-click run menu, where a source whose `filters` speak of
-/// `.zip` files has to offer the runs whose artifacts are named without it.
+/// Used by the right-click menu's source of versions, where a source whose
+/// `filters` speak of `.zip` files has to offer the artifacts whose names are
+/// written without it.
 pub fn matches_artifact(artifact_name: &str, patterns: &[String]) -> bool {
     if patterns.is_empty() {
         return true;
@@ -118,6 +119,19 @@ pub fn matches_artifact(artifact_name: &str, patterns: &[String]) -> bool {
         return false;
     }
     matches_any(&format!("{artifact_name}.zip"), &wide)
+}
+
+/// The filter list of a source, matched against a **release asset's** name. The
+/// pattern list is widened, so a filter written without an extension reaches the
+/// asset that carries one: `dmdext` takes `dmdext.zip`, and `!dmdext` refuses it.
+/// The asset's own name is not touched the way an artifact's is, because a
+/// release asset is published under the name it has: a `notes.txt` asset of a
+/// source filtering `*.zip` stays out.
+pub fn matches_asset(asset_name: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    matches_any(asset_name, &widen(patterns))
 }
 
 /// `!`-prefixed patterns exclude, any positive match includes, and an
@@ -221,6 +235,20 @@ mod tests {
         assert!(!matches_artifact("dmdext.tmp", &patterns(&["!*.tmp"])));
         // No filters at all is no filter.
         assert!(matches_artifact("dmdext", &[]));
+    }
+
+    /// A release asset is published under the name it has, so its filter list is
+    /// widened (a `dmdext` reaches `dmdext.zip`) but the asset's name is not read
+    /// as one about to gain an extension: an asset of its own stays its own.
+    #[test]
+    fn asset_filters_widen_their_names_and_exclusions() {
+        assert!(matches_asset("dmdext.zip", &patterns(&["dmdext"])));
+        assert!(matches_asset("dmdext", &patterns(&["dmdext"])));
+        assert!(!matches_asset("dmdext-x86.zip", &patterns(&["dmdext", "!*-x86"])));
+        // A `*.zip` filter is not widened into a file that has no zip in it.
+        assert!(!matches_asset("notes.txt", &patterns(&["*.zip"])));
+        assert!(matches_asset("notes.txt", &patterns(&["!*.tmp"])));
+        assert!(matches_asset("notes.txt", &[]));
     }
 
     #[test]

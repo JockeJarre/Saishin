@@ -56,8 +56,15 @@ pub(crate) struct PendingFile {
     published_at: Option<DateTime<Utc>>,
     json_accept: bool,
     destination: String,
+    /// The file is an asset of a GitHub **release**, not a workflow artifact. A
+    /// `type = github` source's rows are all of these; an actions source's can be
+    /// either, because a source that publishes releases has both, and its
+    /// right-click menu lists the releases of its repository while its dropdown
+    /// walks the runs. The two never share a download url, so this is how a menu
+    /// says which of them it is reading.
+    from_release: bool,
     /// Take this file over what already sits at the destination. Set on the
-    /// rows a version pick moved - a source's right-click run menu, or its
+    /// rows a version pick moved - a source's right-click release menu, or its
     /// dropdown. The pick names the build that belongs at the path, and that
     /// name is the one the file already there wears, so without this a pick
     /// whose file is on disk would download nothing. A row no pick moved keeps
@@ -966,7 +973,15 @@ fn is_version_token(token: &str) -> bool {
 }
 
 /// Collects the versions of every artifact of a source, newest first, for the
-/// GUI version dropdown. Only used by `--gui`; the CLI path never calls this.
+/// GUI version dropdown and the right-click release menu. Only used by `--gui`;
+/// the CLI path never calls this.
+///
+/// An actions source answers twice: the runs of its workflow, and the releases
+/// of the repository it builds. The runs are what the dropdown walked before,
+/// and the releases are the same repository's published builds, which the
+/// right-click menu lists. A repository with no releases answers with runs
+/// alone, and a failure there is not a failure of the source - the rows came
+/// from the runs, and the menu is the extra.
 async fn collect_versions(
     source: &SourceConfig,
     config: &AppConfig,
@@ -998,8 +1013,49 @@ async fn collect_versions(
             for (run, artifacts) in runs.iter().zip(fetched) {
                 per_run.push((run, artifacts?));
             }
-            Ok(group_run_versions(source, &web_base, &per_run))
+            let mut groups = group_run_versions(source, &web_base, &per_run);
+            // The repository's releases, as the same artifact groups. A
+            // repository that publishes none, or a token that may not read
+            // them, leaves the runs standing on their own.
+            match github::get_recent_releases(http, config, source, token, source.releases).await {
+                Ok(releases) => merge_release_versions(
+                    &mut groups,
+                    group_release_versions(source, &web_base, token.is_some(), &releases),
+                ),
+                Err(AppError::Interrupted) => return Err(AppError::Interrupted),
+                Err(ex) => log::detail(&format!(
+                    "releases of {}/{} not read: {}",
+                    source.owner, source.repo, ex
+                )),
+            }
+            Ok(groups)
         }
+    }
+}
+
+/// Fold the releases' version groups into the runs' groups, and put every
+/// merged group newest first. The two halves agree on the group key, which is
+/// the file's name with the version dropped, so `dmdext-x64.zip` from a release
+/// and `dmdext-x64.zip` from a run share one dropdown, and a group only the
+/// releases carry joins it as a new artifact.
+fn merge_release_versions(groups: &mut Vec<ArtifactVersions>, releases: Vec<ArtifactVersions>) {
+    for release in releases {
+        match groups
+            .iter_mut()
+            .find(|group| group.source_name == release.source_name && group.group_key == release.group_key)
+        {
+            Some(group) => group.versions.extend(release.versions),
+            None => groups.push(release),
+        }
+    }
+    // Newest first across the merged list: the runs came newest first and so
+    // did the releases, and interleaving the two by date is what puts the
+    // newest build of an artifact at the top of a row's dropdown. A file with
+    // no date sits last, as its age is not known.
+    for group in groups.iter_mut() {
+        group.versions.sort_by_key(|file| {
+            std::cmp::Reverse(file.published_at.map(|at| at.timestamp()).unwrap_or(i64::MIN))
+        });
     }
 }
 
@@ -1013,7 +1069,10 @@ fn group_release_versions(
     let mut groups: HashMap<String, Vec<PendingFile>> = HashMap::new();
     for release in releases.iter().filter(|release| !release.draft) {
         for asset in &release.assets {
-            if !source.filters.is_empty() && !glob::matches_any(&asset.name, &source.filters) {
+            // A release asset is published under the name it has, so a filter is
+            // read as it stands and with a `*` added, which is how `dmdext`
+            // reaches the asset `dmdext.zip`.
+            if !source.filters.is_empty() && !glob::matches_asset(&asset.name, &source.filters) {
                 continue;
             }
             let url = if with_token {
@@ -1040,6 +1099,7 @@ fn group_release_versions(
                 published_at: release.published_at,
                 json_accept: false,
                 destination: String::new(),
+                from_release: true,
                 overwrite: false,
             };
             apply_names(source, &mut file);
@@ -1061,8 +1121,8 @@ fn group_run_versions(
             if artifact.expired || artifact.archive_download_url.is_empty() {
                 continue;
             }
-            // The run menu and the dropdown list the artifacts the source's
-            // filters accept, artifact name and file name both.
+            // The dropdown lists the artifacts the source's filters accept,
+            // artifact name and file name both.
             if !source.filters.is_empty() && !glob::matches_artifact(&artifact.name, &source.filters) {
                 continue;
             }
@@ -1087,6 +1147,7 @@ fn group_run_versions(
                 published_at: run.created_at,
                 json_accept: true,
                 destination: String::new(),
+                from_release: false,
                 overwrite: false,
             };
             apply_names(source, &mut file);
@@ -1353,6 +1414,7 @@ async fn resolve_actions(
                 published_at: run.created_at,
                 json_accept: true,
                 destination: String::new(),
+                from_release: false,
                 overwrite: false,
             });
         }
@@ -1414,6 +1476,7 @@ async fn resolve_github(
                 published_at: release.published_at,
                 json_accept: false,
                 destination: String::new(),
+                from_release: true,
                 overwrite: false,
             });
         }
@@ -1447,6 +1510,7 @@ fn resolve_urls(source: &SourceConfig) -> (Vec<PendingFile>, String) {
             published_at: None,
             json_accept: false,
             destination: String::new(),
+            from_release: false,
             overwrite: false,
         });
     }
@@ -1556,6 +1620,7 @@ fn prune_old_files(out_dir: &str, keep: i64, filters: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{TimeZone, Utc};
 
     fn source(kind: SourceKind, version_suffix: bool) -> SourceConfig {
         SourceConfig {
@@ -1793,6 +1858,7 @@ mod tests {
             published_at: None,
             json_accept: false,
             destination: String::new(),
+            from_release: false,
             overwrite: false,
         };
         apply_names(&source, &mut file);
@@ -1837,6 +1903,7 @@ mod tests {
             published_at: None,
             json_accept: false,
             destination: String::new(),
+            from_release: false,
             overwrite: false,
         };
         apply_names(&source, &mut file);
@@ -2058,6 +2125,118 @@ mod tests {
         assert_eq!(groups[0].versions[1].version_label, "run #6240");
     }
 
+    fn dated(day: i64) -> Option<DateTime<Utc>> {
+        Some(Utc.timestamp_opt(day, 0).unwrap())
+    }
+
+    fn release(tag: &str, day: i64, assets: Vec<github::GhAsset>) -> github::GhRelease {
+        github::GhRelease {
+            tag: tag.to_string(),
+            prerelease: false,
+            draft: false,
+            body: String::new(),
+            published_at: dated(day),
+            assets,
+        }
+    }
+
+    /// **A release asset of a name the workflow also uploads joins the run's
+    /// group.** The two halves of an actions source's versions agree on the group
+    /// key, which is the file's name with the version dropped, so one artifact has
+    /// one dropdown that walks runs and releases in date order, newest first.
+    #[test]
+    fn actions_versions_merge_the_releases_into_the_run_groups() {
+        let source = source(SourceKind::Actions, false);
+        // The workflow's artifact arrives as `game.zip`, the release's asset is
+        // named that, so the two are the same file's versions.
+        let newest = run(1_000, 12);
+        let mut groups =
+            group_run_versions(&source, "https://github.com", &[(&newest, vec![artifact_named("game", 20)])]);
+        merge_release_versions(
+            &mut groups,
+            group_release_versions(
+                &source,
+                "https://github.com",
+                false,
+                &[release("v2", 5_000, vec![asset("game.zip", 30)])],
+            ),
+        );
+
+        assert_eq!(groups.len(), 1, "the release joined the run's group, it did not start one");
+        let versions = &groups[0].versions;
+        assert_eq!(versions.len(), 2);
+        // The dated release leads; the run carries no date, so its age is not
+        // known and it goes last.
+        assert_eq!(versions[0].version_label, "v2");
+        assert_eq!(versions[1].version_label, "run #12");
+        // The menu lists releases and leaves runs to the dropdown, and this flag
+        // is the whole of that difference.
+        assert!(versions[0].from_release, "the release asset says it is one");
+        assert!(!versions[1].from_release, "the artifact is not a release");
+    }
+
+    /// **A release asset the workflow never uploads is an artifact of its own.**
+    /// The source's rows and dropdowns are keyed by the file's name, so a published
+    /// build of a file no run carries arrives as a new group, and its tag is the
+    /// version a row for it can walk back to.
+    #[test]
+    fn actions_versions_add_a_group_for_an_asset_only_the_releases_carry() {
+        let source = source(SourceKind::Actions, false);
+        let newest = run(1_000, 12);
+        let mut groups =
+            group_run_versions(&source, "https://github.com", &[(&newest, vec![artifact_named("game", 20)])]);
+        // Two releases, newest first as the API lists them, and a `setup.zip`
+        // asset only the newest one has.
+        merge_release_versions(
+            &mut groups,
+            group_release_versions(
+                &source,
+                "https://github.com",
+                false,
+                &[
+                    release("v2", 5_000, vec![asset("game.zip", 30), asset("setup.zip", 3)]),
+                    release("v1", 4_000, vec![asset("game.zip", 25)]),
+                ],
+            ),
+        );
+
+        let game = groups.iter().find(|group| group.group_key == "game.zip").expect("game.zip");
+        let labels: Vec<&str> = game
+            .versions
+            .iter()
+            .map(|version| version.version_label.as_str())
+            .collect();
+        assert_eq!(labels, ["v2", "v1", "run #12"], "the releases interleave with the runs by date");
+        let setup = groups
+            .iter()
+            .find(|group| group.group_key == "setup.zip")
+            .expect("the release's own asset became a group");
+        assert_eq!(setup.versions.len(), 1);
+        assert_eq!(setup.versions[0].version_label, "v2");
+    }
+
+    /// **A release asset's name is read as it stands, and with a `*` added**: a
+    /// source naming `dmdext` reaches the asset `dmdext.zip`, and a source
+    /// filtering `*.zip` is not widened into a `notes.txt` asset that belongs to
+    /// no download it asked for.
+    #[test]
+    fn release_assets_are_filtered_by_their_published_names() {
+        let mut source = source(SourceKind::Actions, false);
+        source.filters = vec!["dmdext".to_string(), "!*-x86".to_string()];
+        let groups = group_release_versions(
+            &source,
+            "https://github.com",
+            false,
+            &[release(
+                "v2",
+                5_000,
+                vec![asset("dmdext.zip", 30), asset("dmdext-x86.zip", 20), asset("notes.txt", 3)],
+            )],
+        );
+        let keys: Vec<&str> = groups.iter().map(|group| group.group_key.as_str()).collect();
+        assert_eq!(keys, ["dmdext.zip"], "the tag reached the zipped asset, the x86 and notes ones are out");
+    }
+
     #[test]
     fn version_cell_label_shows_names_only_when_the_group_needs_them() {
         let source = source(SourceKind::GitHub, false);
@@ -2074,6 +2253,7 @@ mod tests {
             published_at: None,
             json_accept: false,
             destination: String::new(),
+            from_release: false,
             overwrite: false,
         };
         apply_names(&source, &mut versioned);
