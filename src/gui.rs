@@ -3724,7 +3724,12 @@ mod tests {
                     pairs: vec![
                         ("type".to_string(), "url".to_string()),
                         ("urls".to_string(), "https://example.invalid/a.zip".to_string()),
-                        ("extract_as".to_string(), "*.exe -> app.exe".to_string()),
+                        // A directory target's trailing slash is the whole
+                        // meaning of the rule, so the form must not trim it.
+                        (
+                            "extract_as".to_string(),
+                            "*.exe -> app.exe, *.vpt -> D:/VPinball/Tables/".to_string(),
+                        ),
                     ],
                 },
                 EditableSource {
@@ -3741,7 +3746,10 @@ mod tests {
         // The key the form has no field for rides through untouched.
         let kept = form.apply(&model, Some("demo")).expect("staying named is fine");
         assert_eq!(kept.name, "demo");
-        assert_eq!(kept.get("extract_as"), Some("*.exe -> app.exe"));
+        assert_eq!(
+            kept.get("extract_as"),
+            Some("*.exe -> app.exe, *.vpt -> D:/VPinball/Tables/")
+        );
         form.name = "taken".to_string();
         assert!(form.apply(&model, Some("demo")).unwrap_err().contains("already exists"));
         form.name = "fresh".to_string();

@@ -12,14 +12,19 @@ pub enum SourceKind {
 }
 
 /// One `pattern -> name` pair of the `extract_as` key: an entry whose archive
-/// path matches `pattern` is written to `target` under `extract_to` instead of
-/// to its own path inside the archive.
+/// path matches `pattern` is written to `target` instead of to its own path
+/// inside the archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenameRule {
     /// Glob matched against the entry path — the same string `extract` matches.
     pub pattern: String,
-    /// Destination path relative to `extract_to`, `/`-separated.
+    /// Destination path, `/`-separated: relative to `extract_to`, or absolute
+    /// when it starts with `/` (on Windows, also when it starts with a drive
+    /// letter).
     pub target: String,
+    /// The target ended with a separator, so it is a **directory**: every
+    /// matched entry lands in it under the path `extract` matched it by.
+    pub into_dir: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -675,11 +680,11 @@ fn read_extract(
     }))
 }
 
-/// `extract_as = *.exe -> app.exe, docs/README* -> README.txt`
+/// `extract_as = *.exe -> app.exe, docs/README* -> README.txt, tables/* -> D:/tables/`
 ///
-/// Every comma-separated item is a glob, an arrow (`->` or `=>`) and the name
-/// the match is written as. The arrow is found by its `>`, so a pattern may
-/// itself contain `-` and `=`.
+/// Every comma-separated item is a glob, an arrow (`->` or `=>`) and where to
+/// write the match. The arrow is found by its `>`, so a pattern may itself
+/// contain `-` and `=`.
 fn read_renames(sections: &Sections, section: &str) -> Result<Vec<RenameRule>, AppError> {
     let mut rules = Vec::new();
     for item in get_list(sections, section, "extract_as") {
@@ -694,9 +699,11 @@ fn read_renames(sections: &Sections, section: &str) -> Result<Vec<RenameRule>, A
                 "Section [{section}]: 'extract_as' item '{item}' has no pattern before the arrow."
             )));
         }
+        let (target, into_dir) = clean_target(section, &item, raw_target)?;
         rules.push(RenameRule {
             pattern,
-            target: clean_target(section, &item, raw_target)?,
+            target,
+            into_dir,
         });
     }
     Ok(rules)
@@ -712,10 +719,14 @@ fn split_arrow(item: &str) -> Option<(&str, &str)> {
     Some((&item[..index - 1], &item[index + 1..]))
 }
 
-/// A rename target is always a path **inside** `extract_to`: relative, with no
-/// `..` segment and no drive letter, so a rename can never write outside the
-/// destination the way a crafted archive entry cannot.
-fn clean_target(section: &str, item: &str, raw: &str) -> Result<String, AppError> {
+/// Where a rename rule writes: `Ok((target, into_dir))`.
+///
+/// A relative target is a path **inside** `extract_to`. An absolute target —
+/// `/…` on Unix, `D:\…` on Windows — is taken as it stands, which is safe
+/// because a rule is written in the config file, not carried by an archive. A
+/// target ending in a separator is a **directory** the matched entries keep
+/// their own paths inside. A `..` segment is refused either way.
+fn clean_target(section: &str, item: &str, raw: &str) -> Result<(String, bool), AppError> {
     let raw = raw.trim();
     let text = raw.replace('\\', "/");
     let reject = |reason: &str| -> AppError {
@@ -726,20 +737,52 @@ fn clean_target(section: &str, item: &str, raw: &str) -> Result<String, AppError
     if text.is_empty() {
         return Err(reject("has no file name after the arrow"));
     }
-    if text.starts_with('/') {
-        return Err(reject("is an absolute path; the name is taken relative to extract_to"));
-    }
+    let into_dir = text.ends_with('/');
+    let absolute = text.starts_with('/');
     let segments: Vec<&str> = text.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if segments.iter().any(|s| *s == "..") {
+        // A relative target's `..` is the escape this key must never allow; an
+        // absolute one is simply a path that is not resolved, so a rule writes
+        // somewhere other than where it reads.
+        if absolute {
+            return Err(reject(
+                "is an absolute path with a parent-directory segment, which is not resolved",
+            ));
+        }
+        return Err(reject("would leave the destination directory"));
+    }
+    if segments.first().is_some_and(|s| is_drive_segment(s)) {
+        if segments.len() < 2 {
+            return Err(reject("is a drive letter with no path after it"));
+        }
+        if !cfg!(windows) {
+            return Err(reject(
+                "is a Windows path, which is not an absolute path on this system",
+            ));
+        }
+    }
     if segments.is_empty() {
         return Err(reject("has no file name after the arrow"));
     }
-    if segments.iter().any(|s| *s == "..") {
-        return Err(reject("would leave the destination directory"));
-    }
-    if segments[0].ends_with(':') {
-        return Err(reject("is an absolute path; the name is taken relative to extract_to"));
-    }
-    Ok(segments.join("/"))
+    // The leading separator(s) of an absolute path are kept, so the target is
+    // read from the filesystem root and not from the working directory. A pair
+    // of them is a Windows network share, and must stay a pair.
+    let prefix = if text.starts_with("//") {
+        "//"
+    } else if absolute {
+        "/"
+    } else {
+        ""
+    };
+    let target = format!("{prefix}{}", segments.join("/"));
+    Ok((target, into_dir))
+}
+
+/// `D:`, the head of a Windows drive path, spelled case-insensitively.
+fn is_drive_segment(segment: &str) -> bool {
+    segment.len() == 2
+        && segment.ends_with(':')
+        && segment.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
 }
 
 fn resolve_output_directory(
@@ -1159,11 +1202,13 @@ mod tests {
             vec![
                 RenameRule {
                     pattern: "*.exe".to_string(),
-                    target: "bin/mytool.exe".to_string()
+                    target: "bin/mytool.exe".to_string(),
+                    into_dir: false
                 },
                 RenameRule {
                     pattern: "docs/README*".to_string(),
-                    target: "README.txt".to_string()
+                    target: "README.txt".to_string(),
+                    into_dir: false
                 },
             ]
         );
@@ -1180,6 +1225,123 @@ mod tests {
         let extract = config.sources[0].extract.as_ref().expect("extract");
         assert_eq!(extract.renames[0].pattern, "Tables/*.vpt");
         assert_eq!(extract.renames[0].target, "tables/pinball.vpt");
+        assert!(!extract.renames[0].into_dir);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_absolute_rename_target_is_taken_as_it_stands() {
+        let path = write_ini(
+            "extract-as-abs.ini",
+            "[demo]\ntype = github\nowner = o\nrepo = r\nextract = *\nextract_as = *.vpt => /home/user/VPinball/pinball.vpt\n",
+        );
+        let config = load(&path).expect("load");
+        let extract = config.sources[0].extract.as_ref().expect("extract");
+        assert_eq!(
+            extract.renames[0].target,
+            "/home/user/VPinball/pinball.vpt"
+        );
+        assert!(!extract.renames[0].into_dir);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_rename_target_ending_in_a_slash_is_a_directory() {
+        for (target, expected) in [
+            ("/home/user/VPinball/Tables/", "/home/user/VPinball/Tables"),
+            ("tables/", "tables"),
+        ] {
+            let path = write_ini(
+                "extract-as-dir.ini",
+                &format!(
+                    "[demo]\ntype = github\nowner = o\nrepo = r\nextract = *\nextract_as = Tables/*.vpt -> {target}\n"
+                ),
+            );
+            let config = load(&path).expect("load");
+            let extract = config.sources[0].extract.as_ref().expect("extract");
+            assert_eq!(extract.renames[0].target, expected, "{target}");
+            assert!(extract.renames[0].into_dir, "{target} is a directory");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn a_network_share_target_keeps_its_leading_pair() {
+        let path = write_ini(
+            "extract-as-unc.ini",
+            "[demo]\ntype = github\nowner = o\nrepo = r\nextract = *\nextract_as = *.vpt -> //server/share/tables/\n",
+        );
+        let config = load(&path).expect("load");
+        let extract = config.sources[0].extract.as_ref().expect("extract");
+        assert_eq!(extract.renames[0].target, "//server/share/tables");
+        assert!(extract.renames[0].into_dir);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_trailing_backslash_is_the_parsers_line_continuation() {
+        // An ini file ends a value at a trailing `\` and joins the next line,
+        // so a directory target is spelled with a trailing `/`. What is left is
+        // one name, which fills a folder standing there.
+        let path = write_ini(
+            "extract-as-trailing.ini",
+            "[demo]\ntype = github\nowner = o\nrepo = r\nextract = *\nextract_as = *.vpt -> D:\\VPinball\\Tables\\\n",
+        );
+        let config = load(&path).expect("load");
+        let extract = config.sources[0].extract.as_ref().expect("extract");
+        assert_eq!(extract.renames[0].target, "D:/VPinball/Tables");
+        assert!(!extract.renames[0].into_dir);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_directory_target_keeps_its_drive() {
+        for (target, expected) in [("D:/VPinball/Tables/", "D:/VPinball/Tables")] {
+            let path = write_ini(
+                "extract-as-dir-win.ini",
+                &format!(
+                    "[demo]\ntype = github\nowner = o\nrepo = r\nextract = *\nextract_as = Tables/*.vpt -> {target}\n"
+                ),
+            );
+            let config = load(&path).expect("load");
+            let extract = config.sources[0].extract.as_ref().expect("extract");
+            assert_eq!(extract.renames[0].target, expected, "{target}");
+            assert!(extract.renames[0].into_dir, "{target} is a directory");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_drive_path_is_an_absolute_target() {
+        let path = write_ini(
+            "extract-as-win-abs.ini",
+            "[demo]\ntype = github\nowner = o\nrepo = r\nextract = *\nextract_as = *.vpt -> D:\\pinball\\tables\\pinball.vpt\n",
+        );
+        let config = load(&path).expect("load");
+        let extract = config.sources[0].extract.as_ref().expect("extract");
+        assert_eq!(
+            extract.renames[0].target,
+            "D:/pinball/tables/pinball.vpt"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_windows_drive_path_is_refused_off_windows() {
+        let path = write_ini(
+            "extract-as-win-abs.ini",
+            "[demo]\ntype = github\nowner = o\nrepo = r\nextract = *\nextract_as = *.vpt -> D:\\pinball\\tables\\pinball.vpt\n",
+        );
+        let err = load(&path).expect_err("must fail");
+        assert!(
+            err.to_string()
+                .contains("is a Windows path, which is not an absolute path"),
+            "{err}"
+        );
         std::fs::remove_file(&path).ok();
     }
 
@@ -1189,8 +1351,12 @@ mod tests {
             ("*.exe", "needs an arrow"),
             ("*.exe -> ", "has no file name after the arrow"),
             ("*.exe -> ../../elsewhere.exe", "would leave the destination"),
-            ("*.exe -> /opt/x.exe", "is an absolute path"),
-            ("*.exe -> C:/x.exe", "is an absolute path"),
+            (
+                "*.exe -> /opt/../x.exe",
+                "parent-directory segment, which is not resolved",
+            ),
+            ("*.exe -> /", "has no file name after the arrow"),
+            ("*.exe -> C:", "is a drive letter with no path after it"),
         ] {
             let path = write_ini(
                 "extract-as-bad.ini",

@@ -590,15 +590,17 @@ source sets `extract`, so a source never unpacks anything by accident.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `extract` | *(none)* | Comma-separated globs of entries to extract. Extraction is skipped entirely when absent |
-| `extract_to` | `<out>/<section>` | Destination directory for the unpacked files |
+| `extract_to` | `<out>/<section>` | Destination directory for the unpacked files. A relative path is taken from the folder holding the ini file, an absolute path is used as it stands |
 | `strip_prefix` | `0` | Number of leading path segments to drop. Use `1` for archives that wrap everything in one folder |
-| `extract_as` | *(none)* | Comma-separated `glob -> name` pairs: the entries a glob matches are written under a chosen name instead of the name they have in the archive |
+| `extract_as` | *(none)* | Comma-separated `glob -> name` pairs: the entries a glob matches are written under a chosen name, or into a chosen directory, instead of the name they have in the archive |
 | `overwrite` | `false` | Replace files that already exist. Otherwise existing files are left alone |
 | `keep_zip` | `true` | Set to `false` to delete the archive once extraction finished |
 
 Extraction is always safe against path traversal: entries that would escape the
 destination directory, or that carry a `..` segment, are refused and reported as
-warnings.
+warnings. `extract_as` targets are read from your own ini file, so an entry is
+never moved by the archive's contents; a `..` in a target is refused as a
+configuration error.
 
 Example — drop the wrapper folder and keep only the tables:
 
@@ -619,10 +621,10 @@ keep_zip = false
 `--force` makes `--overwrite` unnecessary; it overrides both the download and the
 extraction step.
 
-### Naming the extracted files
+### Naming and placing the extracted files
 
-`extract_as` gives a matching entry a name of your own choosing. Each item is a
-glob, an arrow (`->` or `=>`) and the name to write it as, and the items are
+`extract_as` gives a matching entry a name and a place of your own choosing. Each
+item is a glob, an arrow (`->` or `=>`) and where to write it, and the items are
 comma-separated like every other list:
 
 ```ini
@@ -634,14 +636,35 @@ extract_as = *.exe -> bin/mytool.exe, docs/README* -> README.txt
 - The glob is matched against the same path `extract` matches, that is the entry
   path **after** `strip_prefix` has dropped its leading segments. The same
   wildcards apply, and a pattern with no `/` also matches the bare file name.
-- The name is taken relative to `extract_to`, so it may open subdirectories
-  (`bin/mytool.exe`). Backslashes work as they do anywhere else in the file.
+- A name with no leading `/` is taken relative to `extract_to`, so it may open
+  subdirectories (`bin/mytool.exe`). Backslashes work as they do anywhere else
+  in the file.
+- A name that is an **absolute path** is used as it stands, so a source can fill
+  a folder that has nothing to do with `extract_to`:
+
+  ```ini
+  extract_as = *.vpt -> D:/VPinball/Tables/
+  extract_as = pinball.vpt -> /home/user/VPinball/pinball.vpt
+  ```
+
+  On Windows a drive letter (`D:/…`, `D:\…`) makes a path absolute, and on
+  macOS and Linux a leading `/` does. A drive-letter path is refused on
+  macOS and Linux, where it names nothing.
+- A name ending in a separator is a **directory**: every entry the glob matches
+  is written inside it, under the path `extract` matched it by — so
+  `strip_prefix` decides how deep inside it lands. One rule thus moves a whole
+  folder, and the entries cannot collide because they keep the names that
+  already tell them apart. Without the trailing separator a name is one file,
+  unless a directory of that name already exists, which is what a table
+  collection looks like. Write the separator as `/`: an ini file reads a
+  trailing `\` as a line continuation. `D:/VPinball/Tables/` and
+  `D:\VPinball\Tables` both fill the folder, the second one because it is
+  standing there.
 - The rules are checked in order and the first match wins. An entry no rule
   matches keeps the name it has in the archive, so a list renames only what it
   names.
-- The name is always inside `extract_to`: an absolute path, a drive letter or a
-  `..` segment is refused as a configuration error, and an item with no arrow is
-  refused too.
+- A name with a `..` segment is refused as a configuration error, and so is an
+  item with no arrow.
 - One name matched by two rules, and one name two entries are renamed to, are
   both said out loud: the first rule wins, and of two entries the one extracted
   last is the one that stays.
@@ -661,6 +684,24 @@ extract = *.exe
 extract_to = ./tools
 strip_prefix = 1
 extract_as = *.exe -> bin/mytool.exe
+overwrite = true
+keep_zip = false
+```
+
+The other usual use is a collection that lives in a fixed folder, such as a
+pinball table set the front end reads: one rule, a directory target, and the
+tables arrive under the names that tell them apart:
+
+```ini
+[territory_tables]
+type = github
+owner = vpinball
+repo = vpin-mame-tables
+filters = *.vpt
+out = ./downloads/tables
+extract = *.vpt
+strip_prefix = 1
+extract_as = *.vpt -> D:/VPinball/Tables/
 overwrite = true
 keep_zip = false
 ```

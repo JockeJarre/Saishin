@@ -71,11 +71,14 @@ changelog = true
 ; strip_prefix = 1
 ; overwrite = true
 ; keep_zip = true
-; extract_as gives the files it extracts names of your own, as
+; extract_as gives the files it extracts names and places of your own, as
 ; 'glob -> name' pairs. The globs match the same entry paths 'extract' matches,
-; the name is relative to extract_to, the first matching rule wins, and an entry
-; no rule matches keeps its name from the archive.
+; the first matching rule wins, and an entry no rule matches keeps its name from
+; the archive. The name is relative to extract_to, unless it is an absolute
+; path, which is taken as it stands. A name ending in a slash is a directory:
+; the matched entries keep their own names inside it.
 ; extract_as = *.exe -> bin/saishin.exe, docs/README* -> README.txt
+; extract_as = *.vpt -> D:/VPinball/Tables/
 
 
 ; ---------------------------------------------------------------------------

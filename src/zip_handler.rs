@@ -71,22 +71,29 @@ pub fn extract(
             .renames
             .iter()
             .find(|rule| glob::matches(&relative, &rule.pattern));
-        let written_as = match target_rule {
-            Some(rule) => rule.target.as_str(),
-            None => relative.as_str(),
+        let target = match target_rule {
+            Some(rule) => rename_target(&root, rule, &relative),
+            None => join_inside(&root, &relative),
         };
-        let target = join_inside(&root, written_as);
         let Some(target) = target else {
             log::warn(&format!(
                 "refusing to extract outside the destination: {raw_name}"
             ));
             continue;
         };
-        if let Some(rule) = target_rule {
-            if !renamed_targets.insert(rule.target.clone()) {
+        // A rule naming one file is known from the config; a rule naming a
+        // directory is only known once the entry's own name completed it.
+        let written_as = target_rule.map(|rule| {
+            if rule.into_dir {
+                target.display().to_string()
+            } else {
+                rule.target.clone()
+            }
+        });
+        if let Some(written_as) = &written_as {
+            if !renamed_targets.insert(written_as.clone()) {
                 log::warn(&format!(
-                    "more than one entry maps to {}, the last one extracted wins",
-                    rule.target
+                    "more than one entry maps to {written_as}, the last one extracted wins"
                 ));
             }
         }
@@ -120,8 +127,8 @@ pub fn extract(
             }
         })?;
         written += 1;
-        match target_rule {
-            Some(rule) => log::progress(&format!("extracted {relative} as {}", rule.target)),
+        match written_as {
+            Some(written_as) => log::progress(&format!("extracted {relative} as {written_as}")),
             None => log::progress(&format!("extracted {relative}")),
         }
     }
@@ -145,6 +152,39 @@ fn absolute_of(path: &str) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(candidate)
     }
+}
+
+/// Where a rename rule sends one entry.
+///
+/// The rule's target is a path under `root` when it is relative, and used as it
+/// stands when it is absolute — the rule came from the config file, so it is
+/// the user's own choice of destination. A target ending in a separator, or a
+/// directory standing where the target points, is a **directory**: the entries
+/// land in it under the path they were matched by.
+fn rename_target(root: &Path, rule: &RenameRule, relative: &str) -> Option<PathBuf> {
+    let base = if is_absolute(&rule.target) {
+        PathBuf::from(&rule.target)
+    } else {
+        join_inside(root, &rule.target)?
+    };
+    // A target is one file name unless it says it is a folder, by its trailing
+    // separator, or a folder of that name is standing there already.
+    if rule.into_dir || base.is_dir() {
+        join_inside(&base, relative)
+    } else {
+        Some(base)
+    }
+}
+
+fn is_absolute(target: &str) -> bool {
+    // A leading `/` covers `/dir` and the Windows network share `//server/dir`.
+    target.starts_with('/')
+        || (cfg!(windows)
+            && target.split('/').next().is_some_and(|head| {
+                head.len() == 2
+                    && head.ends_with(':')
+                    && head.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            }))
 }
 
 /// Joins a `/`-separated archive path onto the destination root, returning
@@ -229,11 +269,23 @@ mod tests {
     fn rules(pairs: &[(&str, &str)]) -> Vec<RenameRule> {
         pairs
             .iter()
-            .map(|(pattern, target)| RenameRule {
-                pattern: pattern.to_string(),
-                target: target.to_string(),
+            .map(|(pattern, target)| {
+                // Config normalizes separators and reads a trailing one as a
+                // directory; the test rules are built the same way.
+                let text = target.replace('\\', "/");
+                RenameRule {
+                    pattern: pattern.to_string(),
+                    into_dir: text.ends_with('/'),
+                    target: text.trim_end_matches('/').to_string(),
+                }
             })
             .collect()
+    }
+
+    /// An absolute version of a path in the test workdir, written with `/`
+    /// separators as a config file would.
+    fn absolute(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
     }
 
     #[test]
@@ -372,6 +424,163 @@ mod tests {
             "exe"
         );
         assert!(!destination.join("never.exe").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_absolute_target_writes_where_it_names() {
+        let dir = workdir("rename-abs");
+        let archive = dir.join("a.zip");
+        make_archive(&archive, &[("wrapper/pinball.vpt", "vpt")]);
+        let destination = dir.join("out");
+        let outside = dir.join("tables");
+        let mut opts = options(&destination, &["*"]);
+        opts.strip_prefix = 1;
+        opts.renames = rules(&[("*.vpt", &format!("{}/pinball.vpt", absolute(&outside)))]);
+
+        extract(archive.to_str().unwrap(), &opts, false).expect("extract");
+
+        assert_eq!(
+            std::fs::read_to_string(outside.join("pinball.vpt")).expect("absolute target"),
+            "vpt"
+        );
+        assert!(
+            !destination.join("pinball.vpt").exists(),
+            "the destination is not where an absolute target writes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_target_ending_in_a_slash_keeps_each_entry_name() {
+        let dir = workdir("rename-dir");
+        let archive = dir.join("a.zip");
+        make_archive(
+            &archive,
+            &[
+                ("tables/pinball.vpt", "pinball"),
+                ("tables/deep/city.vpt", "city"),
+            ],
+        );
+        let destination = dir.join("out");
+        let outside = dir.join("tables");
+        let mut opts = options(&destination, &["*"]);
+        opts.strip_prefix = 1;
+        opts.renames = rules(&[("*.vpt", &format!("{}/", absolute(&outside)))]);
+
+        extract(archive.to_str().unwrap(), &opts, false).expect("extract");
+
+        assert_eq!(
+            std::fs::read_to_string(outside.join("pinball.vpt")).expect("first table"),
+            "pinball"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("deep/city.vpt")).expect("second table"),
+            "city",
+            "a nested entry keeps its own path under the directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_relative_directory_target_keeps_each_entry_name() {
+        let dir = workdir("rename-rel-dir");
+        let archive = dir.join("a.zip");
+        make_archive(&archive, &[("bin/tool.exe", "exe"), ("bin/tool.dll", "dll")]);
+        let destination = dir.join("out");
+        let mut opts = options(&destination, &["*"]);
+        opts.strip_prefix = 1;
+        opts.renames = rules(&[("*", "tools/")]);
+
+        extract(archive.to_str().unwrap(), &opts, false).expect("extract");
+
+        assert_eq!(
+            std::fs::read_to_string(destination.join("tools/tool.exe")).expect("exe"),
+            "exe"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("tools/tool.dll")).expect("dll"),
+            "dll"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_drive_target_writes_where_it_names() {
+        let dir = workdir("rename-drive");
+        let archive = dir.join("a.zip");
+        make_archive(&archive, &[("wrapper/pinball.vpt", "vpt")]);
+        let destination = dir.join("out");
+        // The workdir sits on a drive (`C:/…`), the shape a Windows config file
+        // writes, and a drive letter — not a leading `/` — makes it absolute.
+        let tables = absolute(&dir.join("tables"));
+        assert!(
+            tables.chars().next().is_some_and(|c| c.is_ascii_alphabetic()),
+            "{tables} must carry a drive letter"
+        );
+        let mut opts = options(&destination, &["*"]);
+        opts.strip_prefix = 1;
+        opts.renames = rules(&[("*.vpt", &format!("{tables}/pinball.vpt"))]);
+
+        extract(archive.to_str().unwrap(), &opts, false).expect("extract");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("tables/pinball.vpt")).expect("drive target"),
+            "vpt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_directory_target_that_exists_already_takes_the_entries() {
+        // `D:/VPinball/Tables` with no trailing slash names a file, unless a
+        // directory of that name is already there, which is what a table
+        // collection looks like.
+        let dir = workdir("rename-existing-dir");
+        let archive = dir.join("a.zip");
+        make_archive(&archive, &[("tables/pinball.vpt", "vpt")]);
+        let destination = dir.join("out");
+        let outside = dir.join("tables");
+        std::fs::create_dir_all(&outside).expect("pre-existing tables dir");
+        let mut opts = options(&destination, &["*"]);
+        opts.strip_prefix = 1;
+        opts.renames = rules(&[("*.vpt", &absolute(&outside))]);
+
+        extract(archive.to_str().unwrap(), &opts, false).expect("extract");
+
+        assert_eq!(
+            std::fs::read_to_string(outside.join("pinball.vpt")).expect("table in the directory"),
+            "vpt"
+        );
+        assert!(
+            !outside.join("pinball.vpt").is_dir(),
+            "the entry is a file, not a directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_absolute_target_takes_an_entrys_own_name_into_the_directory() {
+        // Two entries, one directory target: both names are used, so the
+        // collision warning is not raised for them.
+        let dir = workdir("rename-dir-collide");
+        let archive = dir.join("a.zip");
+        make_archive(&archive, &[("a/tool.exe", "one"), ("b/tool.exe", "two")]);
+        let destination = dir.join("out");
+        let mut opts = options(&destination, &["*"]);
+        opts.renames = rules(&[("*/tool.exe", "tools/")]);
+
+        extract(archive.to_str().unwrap(), &opts, false).expect("extract");
+
+        assert_eq!(
+            std::fs::read_to_string(destination.join("tools/a/tool.exe")).expect("first"),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("tools/b/tool.exe")).expect("second"),
+            "two"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
