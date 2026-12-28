@@ -38,7 +38,8 @@ out_dir = ./downloads
 ; close_on_finish = true
 
 ; Optional. How many recent workflow runs (or releases) the --gui version
-; dropdown offers per artifact. A source section may override this with its
+; dropdown offers per artifact, and how far back an actions source's
+; right-click release menu reaches. A source section may override this with its
 ; own 'releases'. Default: 10.
 ; releases = 10
 
@@ -60,6 +61,9 @@ filters = *.zip
 out = ./builds/release
 changelog = true
 ; version_suffix = true
+; --gui: press this source's name to open the repository's page, right-click it
+; for its releases. A source that reported no new artifacts answers both from
+; the line it stands on under the table.
 
 ; Uncomment to unpack what was downloaded.
 ; extract = *
@@ -79,7 +83,7 @@ changelog = true
 ; every push, one per platform. Reading artifacts always needs a token, so
 ; 'saishin --login' once. This is the source with something to download now:
 ; each run names its artifacts after the build, and the --gui dropdown offers
-; the older runs of the same platform.
+; the older runs of the same platform - and the releases of the repository.
 ; ---------------------------------------------------------------------------
 [saishin_builds]
 type = actions
@@ -89,7 +93,13 @@ workflow = CI
 runs = 10
 ; 'workflow' is a glob against the workflow name (the 'name:' line in the
 ; file); 'filters' match the artifact name, and the saved file gets .zip
-; appended to it.
+; appended to it. Every filter is read twice here: as it stands, and with a
+; '*' added, so '*windows-x64*' also takes an artifact that ends up as
+; 'windows-x64.zip'. A release asset of the same repository is published under
+; its own name, so a filter is read as it stands and with a '*' added, and
+; 'dmdext' reaches the asset 'dmdext.zip'. Right-click a row's source for the
+; releases of its repository - a section that reported no new artifacts has the
+; same menu on its name.
 ; 'branch' offers only the runs of one branch ('main', 'develop', ...).
 ; Empty - the default - reads every branch.
 branch = main

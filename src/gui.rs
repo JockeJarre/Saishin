@@ -104,6 +104,11 @@ const OK_HEIGHT: f32 = 26.0;
 /// the text - so the cell is this wide and its text is cut to it.
 const ROW_SOURCE_WIDTH: f32 = 150.0;
 const ROW_CELL_HEIGHT: f32 = 20.0;
+/// The right-click release menu. Release tags run `v1.0.0`, so the width is a
+/// tag plus the count of files the pick brings; the height is what a source's
+/// whole `releases` window needs, and past that the menu scrolls.
+const RELEASE_MENU_WIDTH: f32 = 260.0;
+const RELEASE_MENU_HEIGHT: f32 = 260.0;
 
 /// The mark for a file being unzipped: a square turning where the download's
 /// circle spins, in an amber no download wears. The motion is the same, so the
@@ -202,8 +207,303 @@ fn is_family_owner(families: &[VersionFamily], family: usize, row: usize) -> boo
         .unwrap_or(false)
 }
 
+/// Give every row from `from` on its version family. Rows that offer exactly
+/// the same versions (the files of one release, or of one workflow run) share
+/// one dropdown, so picking a version there switches all of them. The families
+/// already built are kept, and a row whose versions match one of them joins it,
+/// which is what lets rows arrive after the window opened - a run picked from
+/// the right-click menu below - without re-numbering the rows on screen.
+fn assign_families(entries: &mut [ArtifactEntry], families: &mut Vec<VersionFamily>, from: usize) {
+    // A family is keyed by the versions it offers, the same key `new` uses:
+    // the source, and the list of its labels.
+    let mut by_labels: HashMap<(String, Vec<String>), usize> = HashMap::new();
+    for (index, family) in families.iter().enumerate() {
+        let Some(&row) = family.rows.first() else { continue };
+        let Some(entry) = entries.get(row) else { continue };
+        by_labels.insert((entry.file.source_name.clone(), family.labels.clone()), index);
+    }
+    for index in from..entries.len() {
+        let Some(entry) = entries.get_mut(index) else { continue };
+        if entry.family.is_some() || entry.versions.is_empty() {
+            continue;
+        }
+        let labels: Vec<String> = entry
+            .versions
+            .iter()
+            .map(|version| version_cell_label(version, false))
+            .collect();
+        let key = (entry.file.source_name.clone(), labels.clone());
+        match by_labels.get(&key) {
+            Some(family) => {
+                let family = *family;
+                if let Some(family) = families.get_mut(family) {
+                    family.rows.push(index);
+                }
+                entry.family = Some(family);
+            }
+            None => {
+                by_labels.insert(key, families.len());
+                families.push(VersionFamily {
+                    rows: vec![index],
+                    labels,
+                    picked: entry.version_index,
+                });
+                entry.family = Some(families.len() - 1);
+            }
+        }
+    }
+}
+
+/// One GitHub release a source can offer, as the right-click menu lists it: the
+/// tag the menu shows, and the assets of that release the source's filters
+/// accept. Built from the version groups, which for an actions source carry the
+/// repository's releases next to its workflow runs - so the menu has releases to
+/// offer for a source the check found nothing new for: those files are in the
+/// groups, they just never became rows.
+#[derive(Clone)]
+struct ReleaseOffer {
+    label: String,
+    files: Vec<PendingFile>,
+    /// The release's date, for the menu's order. A release with no date sorts
+    /// last, as nothing says it is the newest.
+    when: i64,
+}
+
+/// The releases of one source's artifacts, newest first, as the menu lists them.
+/// Only files that came off a release count - an actions source's groups also
+/// carry its workflow runs, and those are the dropdown's, not the menu's. The
+/// groups arrive per artifact, so releases are collected across them: a tag seen
+/// in two groups is one release carrying two of the source's files, which is
+/// what makes the menu say what a pick brings down.
+fn release_offers(versions: &[Vec<PendingFile>]) -> Vec<ReleaseOffer> {
+    let mut offers: Vec<ReleaseOffer> = Vec::new();
+    for group in versions {
+        for version in group {
+            if !version.from_release {
+                continue;
+            }
+            let label = version.version_label.trim();
+            if label.is_empty() {
+                continue;
+            }
+            let when = version
+                .published_at
+                .map(|at| at.timestamp())
+                .unwrap_or(i64::MIN);
+            match offers.iter_mut().find(|offer| offer.label == label) {
+                Some(offer) => {
+                    offer.when = offer.when.max(when);
+                    if !offer.files.iter().any(|file| file.url == version.url) {
+                        offer.files.push(version.clone());
+                    }
+                }
+                None => offers.push(ReleaseOffer {
+                    label: label.to_string(),
+                    files: vec![version.clone()],
+                    when,
+                }),
+            }
+        }
+    }
+    // Newest first: the menu is read top down, and the release the repository
+    // published last is the one a pointer stops on. `sort_by_key` is stable, so
+    // releases sharing a date keep the order the API listed them in.
+    offers.sort_by_key(|offer| std::cmp::Reverse(offer.when));
+    offers
+}
+
+/// Points one row at `file`, and the family that row belongs at with it: a
+/// family shares one dropdown, so its pick has to name the run every row of
+/// it was just switched to. A row a pick moved is told to replace the file at
+/// its destination: the names workflow artifacts land under do not carry the
+/// run, so what sits there is a file from another version, and a plain
+/// download would read it as up to date and skip it. A row the pick leaves on
+/// the version it already showed keeps the plain rule, which is what lets a
+/// stopped run continue where it left off.
+fn set_row_to_version(entries: &mut [ArtifactEntry], families: &mut [VersionFamily], row: usize, file: &PendingFile) {
+    let family = {
+        let Some(entry) = entries.get_mut(row) else { return };
+        if entry.file.url != file.url {
+            // A transfer of the old file that stopped early left pieces at the
+            // path it was writing, and a transfer resuming from them would put
+            // the old build's bytes at the front of the new one. A workflow
+            // artifact lands under a name that carries no run number, so a pick
+            // usually writes over the very path the old file owns, and its
+            // pieces go with the pick. A source with `version_suffix` gives
+            // every version a name of its own, and there the pick takes a
+            // different path, so the pieces at the one being left are the old
+            // version's own and stay resumable.
+            if entry.file.destination == file.destination {
+                crate::downloader::abandon_pieces(&entry.file.destination);
+            }
+            entry.file = file.clone();
+            entry.file.overwrite = true;
+        }
+        entry.selected = true;
+        if let Some(position) = entry.versions.iter().position(|version| version.url == file.url) {
+            entry.version_index = position;
+        }
+        entry.family
+    };
+    if let Some(family) = family {
+        if let Some(family) = families.get_mut(family) {
+            let label = file.version_label.trim();
+            if let Some(position) = family.labels.iter().position(|labeled| labeled == label) {
+                family.picked = position;
+            }
+        }
+    }
+}
+
+/// What the marks and the release menu of a row answer with: the section the
+/// marks edit, and the release a menu pick names.
+enum RowAction {
+    Edit(String),
+    Delete(String),
+    /// A release picked from a row's menu: the section, and the release's tag.
+    Release(String, String),
+}
+
+/// One entry of a source's release menu. A release usually carries several of
+/// the source's files, and the menu says so, because picking it puts all of them
+/// in the list.
+fn release_button(ui: &mut egui::Ui, offer: &ReleaseOffer, picked: bool) -> bool {
+    let text = if offer.files.len() == 1 {
+        offer.label.clone()
+    } else {
+        format!("{}  ({} files)", offer.label, offer.files.len())
+    };
+    // The release the rows show now wears the strong face: a menu opened from a
+    // row should say which of its entries that row already is.
+    let button = ui.button(if picked {
+        egui::RichText::new(text).strong()
+    } else {
+        egui::RichText::new(text)
+    });
+    let clicked = button.clicked();
+    if picked {
+        button.on_hover_text("The rows show this release now.");
+    }
+    clicked
+}
+
+/// The release every source's rows show, by lower-cased section name, as the
+/// label the menus mark. A release carries every artifact of its source, and the
+/// rows of one source share their labels, so the first row that has a dropdown
+/// answers for all of them. A source with no rows (nothing new was found) shows
+/// nothing, and says so with an empty label.
+fn source_picks(entries: &[ArtifactEntry], families: &[VersionFamily]) -> HashMap<String, String> {
+    let mut picks: HashMap<String, String> = HashMap::new();
+    for entry in entries {
+        let key = entry.file.source_name.to_lowercase();
+        if picks.contains_key(&key) {
+            continue;
+        }
+        let label = match entry.family {
+            Some(family) => {
+                let family = &families[family];
+                family
+                    .labels
+                    .get(family.picked)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            // A row with no dropdown carries its version on its own.
+            None => entry.file.version_label.trim().to_string(),
+        };
+        picks.insert(key, label);
+    }
+    picks
+}
+
+/// The right-click menu of one source: the releases its repository published,
+/// newest first, as many as the source's `releases` window reaches. `picked` is
+/// the release the rows already show. The list scrolls, so a source with a long
+/// history does not make a menu taller than the window. Returns the release the
+/// pointer left the menu on.
+fn release_menu(ui: &mut egui::Ui, offers: &[ReleaseOffer], picked: &str) -> Option<String> {
+    // The popup sizes itself to its content, and a scroll area measures a
+    // column of buttons, which is narrower than a tag plus its count.
+    ui.set_min_width(RELEASE_MENU_WIDTH);
+    ui.weak(format!("releases ({} shown)", offers.len()));
+    let mut chosen: Option<String> = None;
+    egui::ScrollArea::vertical()
+        .max_height(RELEASE_MENU_HEIGHT)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for offer in offers {
+                if release_button(ui, offer, offer.label == picked) {
+                    chosen = Some(offer.label.clone());
+                }
+            }
+        });
+    chosen
+}
+
+/// The releases every source with a repository offers, by lower-cased section
+/// name. The version map is keyed by (source, artifact), so a source's groups
+/// are gathered and read across the artifacts instead of down one of them,
+/// which is what turns a list of assets into a list of releases.
+///
+/// A `github` source is included with an `actions` one: both name a repository,
+/// and a `github` source is the common reason a source reports nothing new at
+/// all - its newest release is already on disk, which is exactly the source a
+/// right-click is asked of. A `url` source names no repository, so it is out.
+fn releases_of_sources(
+    sources: &[SourceConfig],
+    offered: &HashMap<(String, String), Vec<PendingFile>>,
+) -> HashMap<String, Vec<ReleaseOffer>> {
+    let mut menus: HashMap<String, Vec<ReleaseOffer>> = HashMap::new();
+    for source in sources.iter().filter(|source| source.kind != SourceKind::Url) {
+        let groups: Vec<Vec<PendingFile>> = offered
+            .iter()
+            .filter(|((name, _), _)| name.eq_ignore_ascii_case(&source.name))
+            .map(|(_, versions)| versions.clone())
+            .collect();
+        let offers = release_offers(&groups);
+        if !offers.is_empty() {
+            menus.insert(source.name.to_lowercase(), offers);
+        }
+    }
+    menus
+}
+
+/// The web page of the repository a source names, as far as it names one: the
+/// address bar of the source's own project. A `url` source has no repository,
+/// and a section whose `owner` or `repo` was left out has none either, so both
+/// answer with nothing.
+fn repository_url(sources: &[SourceConfig], config: &AppConfig, name: &str) -> Option<String> {
+    let source = sources.iter().find(|source| source.name.eq_ignore_ascii_case(name))?;
+    if source.kind == SourceKind::Url
+        || source.owner.trim().is_empty()
+        || source.repo.trim().is_empty()
+    {
+        return None;
+    }
+    Some(format!(
+        "{}/{}/{}",
+        crate::github_web_base(config),
+        source.owner.trim(),
+        source.repo.trim()
+    ))
+}
+
+/// What a source's name says about the pointer: the releases a right-click
+/// brings up, where the source has them, and the page a press opens, where it
+/// names a repository. A source with neither answers with no words at all.
+fn source_name_tip(has_offers: bool, names_repo: bool) -> Option<&'static str> {
+    match (has_offers, names_repo) {
+        (true, true) => Some("Right-click for this repository's releases. Press to open its page."),
+        (true, false) => Some("Right-click for this repository's releases."),
+        (false, true) => Some("Press this name to open the repository's page."),
+        (false, false) => None,
+    }
+}
+
 /// Applies the version picked in a family dropdown to every row of it, so the
-/// file names and sizes beside the rows follow the pick.
+/// file names and sizes beside the rows follow the pick. A row the pick moves
+/// to another version is told to replace the file at its destination, as a row
+/// a release menu moves is: the pick names the version that belongs there.
 fn apply_picks(entries: &mut [ArtifactEntry], families: &mut [VersionFamily], picks: Vec<(usize, usize)>) {
     for (family_index, label_index) in picks {
         let Some(family) = families.get_mut(family_index) else { continue };
@@ -216,17 +516,141 @@ fn apply_picks(entries: &mut [ArtifactEntry], families: &mut [VersionFamily], pi
                     .iter()
                     .position(|version| version_cell_label(version, false) == label);
                 if let Some(position) = position {
+                    let next = &entry.versions[position];
+                    let moved = next.url != entry.file.url;
+                    if moved && entry.file.destination == next.destination {
+                        // The row is leaving the path its new file now owns, so
+                        // the pieces sitting there are of the build the pick
+                        // just refused. See `set_row_to_version`.
+                        crate::downloader::abandon_pieces(&entry.file.destination);
+                    }
+                    // A row's word is given by a move and kept by a pick that
+                    // only names the version already showing: the rows stay
+                    // where the last move put them, so a row a release menu
+                    // moved stays a row that has to be written.
+                    let word = entry.file.overwrite;
                     entry.version_index = position;
                     entry.file = entry.versions[position].clone();
+                    entry.file.overwrite = moved || word;
                 }
             }
         }
     }
 }
 
+/// Point one source's rows at one of its releases, and answer with what the pick
+/// did: rows switched, rows added, rows of the source on screen.
+///
+/// Every row of the source whose file the release carries is switched to that
+/// release's asset, rows the check did not offer are added, and a row the
+/// release has nothing for keeps its file. The source's rows are the unit,
+/// because a release is a published set of the whole source - its assets belong
+/// together, and a menu opened from one row of it names a release the other rows
+/// can take too.
+fn pick_release(
+    entries: &mut Vec<ArtifactEntry>,
+    families: &mut Vec<VersionFamily>,
+    releases: &HashMap<String, Vec<ReleaseOffer>>,
+    offered: &HashMap<(String, String), Vec<PendingFile>>,
+    source: &str,
+    label: &str,
+) -> (usize, usize, usize) {
+    let Some(offer) = releases
+        .get(&source.to_lowercase())
+        .and_then(|offers| offers.iter().find(|offer| offer.label == label))
+        .cloned()
+    else {
+        return (0, 0, entries.len());
+    };
+    let mut switched = 0usize;
+    // Rows already on screen: take the release's asset for the same file.
+    for index in 0..entries.len() {
+        let Some(entry) = entries.get(index) else { continue };
+        if !entry.file.source_name.eq_ignore_ascii_case(source) {
+            continue;
+        }
+        let group = entry.file.group_key.clone();
+        let Some(file) = offer
+            .files
+            .iter()
+            .find(|file| file.group_key == group)
+            .cloned()
+        else {
+            continue;
+        };
+        set_row_to_version(entries, families, index, &file);
+        switched += 1;
+    }
+    // The release's assets no row shows: they were up to date, so the check
+    // never offered them. Here they are, as rows a pick brought in.
+    let mut added: Vec<PendingFile> = Vec::new();
+    for file in &offer.files {
+        let known = entries.iter().any(|entry| {
+            entry.file.source_name.eq_ignore_ascii_case(source) && entry.file.url == file.url
+        });
+        if !known {
+            added.push(file.clone());
+        }
+    }
+    let added_count = added.len();
+    if !added.is_empty() {
+        let from = entries.len();
+        for mut file in added {
+            // The reason the check never offered this file is that it was
+            // already at the destination, so only a pick of its release has a
+            // reason to want it, and that reason is the release's own bytes.
+            file.overwrite = true;
+            // A piece at that path is of whatever transfer last wrote it,
+            // which is a build the pick did not name.
+            crate::downloader::abandon_pieces(&file.destination);
+            // The row's dropdown lists the versions of its file, which is what
+            // the source's whole offer has for that group - its releases and,
+            // for an actions source, its runs too.
+            let versions: Vec<PendingFile> = offered
+                .iter()
+                .find(|((name, key), _)| {
+                    name.eq_ignore_ascii_case(&file.source_name) && key == &file.group_key
+                })
+                .map(|(_, versions)| versions.clone())
+                .unwrap_or_default();
+
+            let version_index = versions
+                .iter()
+                .position(|version| version.url == file.url)
+                .unwrap_or(0);
+            entries.push(ArtifactEntry {
+                file,
+                selected: true,
+                versions,
+                version_index,
+                family: None,
+            });
+        }
+        assign_families(entries, families, from);
+    }
+    let rows = entries
+        .iter()
+        .filter(|entry| entry.file.source_name.eq_ignore_ascii_case(source))
+        .count();
+    (switched, added_count, rows)
+}
+
 struct SelectionApp {
     entries: Vec<ArtifactEntry>,
     families: Vec<VersionFamily>,
+    /// Every version the sources offered, by source and artifact group, as
+    /// `collect_new` delivered them. The rows carry the slice of their own
+    /// group; this is the whole of it, which is what a right-click menu reads:
+    /// the releases of a source's repository, and the files each release
+    /// carries, including the files the check did not offer because they were
+    /// already up to date.
+    offered: HashMap<(String, String), Vec<PendingFile>>,
+    /// The releases of the actions sources' repositories, by lower-cased
+    /// section name, newest first. Built with the rows, and the whole of what a
+    /// row's right-click menu can offer. An `Arc` because the drawing loop
+    /// reads it while the rows are borrowed, and cloning it is then one
+    /// reference and not the list.
+    releases: Arc<HashMap<String, Vec<ReleaseOffer>>>,
     job: Arc<GuiJob>,
     result: Arc<GuiResult>,
     cancel: Arc<AtomicBool>,
@@ -533,9 +957,9 @@ fn doc(key: &str) -> &'static str {
         "branch" => "Only runs of this branch are offered, e.g. 'main'. Empty reads every branch.",
         "only_successful_builds" => "Only runs that ended 'success' offer their files. Off offers a finished red run's files too - a failed build can carry the download you want. Default: on.",
         "urls" => "The addresses to offer, comma separated. Each needs http:// or https://.",
-        "filters" => "Globs the file names are matched against, comma separated; a '!' before a glob refuses a match. Empty takes every file. An actions artifact always gets '.zip' appended.",
+        "filters" => "Globs the file names are matched against, comma separated; a '!' before a glob refuses a match. Empty takes every file. An actions artifact always gets '.zip' appended, so each of its globs is read twice: as it stands, and with a '*' added - '*.zip' takes the artifact 'dmdext', which arrives as 'dmdext.zip'.",
         "out" => "The directory downloaded files land in. Empty takes [general]'s out_dir. A relative path here counts from the directory of the ini file.",
-        "releases" => "How many releases (or runs) the version dropdown offers per artifact. Default: [general]'s 'releases', 10.",
+        "releases" => "How many releases (or runs) the version dropdown offers per artifact, and how far back a source's right-click release menu reaches. Default: [general]'s 'releases', 10.",
         "keep" => "How many newest files the out directory keeps after a run; older ones are pruned. 0 keeps everything.",
         "changelog" => "Offer the release notes as a file of their own next to each release's assets.",
         "version_suffix" => "Append the version to the saved file name.",
@@ -1060,12 +1484,15 @@ impl SelectionApp {
     /// majority of it on a quiet day. One row per section, trash and pencil
     /// at the left, the name saying which. `seen` is the table's sources,
     /// lower-cased; the empty screen passes nothing and lists every section.
+    /// An actions name answers a right-click with the releases of its
+    /// repository, which is how a source that reported nothing new still gets a
+    /// build from the past.
     fn quiet_list(
         &self,
         ui: &mut egui::Ui,
         model: &ConfigModel,
         seen: &[String],
-    ) -> Option<(String, bool)> {
+    ) -> Option<RowAction> {
         let quiet: Vec<&EditableSource> = model
             .sources
             .iter()
@@ -1074,7 +1501,7 @@ impl SelectionApp {
         if quiet.is_empty() {
             return None;
         }
-        let mut action: Option<(String, bool)> = None;
+        let mut action: Option<RowAction> = None;
         ui.add_space(10.0);
         ui.weak("sources with no new artifacts:");
         for section in quiet {
@@ -1095,16 +1522,86 @@ impl SelectionApp {
                     paint_pencil,
                 );
                 if trash {
-                    action = Some((name.clone(), false));
+                    action = Some(RowAction::Delete(name.clone()));
                 }
                 if edit {
-                    action = Some((name, true));
+                    action = Some(RowAction::Edit(name.clone()));
                 }
-                ui.label(section.name.clone());
-                ui.weak("no new artifacts");
+                let offers = self
+                    .releases
+                    .get(&name.to_lowercase())
+                    .filter(|offers| !offers.is_empty())
+                    .cloned();
+                // The name and the note about it are one label, so the whole
+                // line answers the pointer. Set the note down beside the name as
+                // its own widget, and only the name - some thirty points of it -
+                // senses the click, while the words that tell you to right-click
+                // sit on dead text beside it. A label is asked to take the width
+                // it needs, and a click is sensed across all of it.
+                let note = match &offers {
+                    Some(_) => "  no new artifacts - right-click for releases",
+                    None => "  no new artifacts",
+                };
+                let repo = repository_url(&self.job.sources, &self.job.config, &name);
+                let mut line = egui::text::LayoutJob::default();
+                egui::RichText::new(section.name.clone()).append_to(
+                    &mut line,
+                    ui.style(),
+                    egui::FontSelection::Default,
+                    egui::Align::Center,
+                );
+                egui::RichText::new(note).weak().append_to(
+                    &mut line,
+                    ui.style(),
+                    egui::FontSelection::Default,
+                    egui::Align::Center,
+                );
+                let label = ui.add(egui::Label::new(line).sense(egui::Sense::click()));
+                // Only a source with releases to show says what a right-click
+                // answers, and a source naming a repository says what a press
+                // opens.
+                let tip = source_name_tip(offers.is_some(), repo.is_some());
+                let label = match tip {
+                    Some(tip) => label.on_hover_text(tip),
+                    None => label,
+                };
+                if label.clicked() {
+                    if let Some(url) = repo {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+                if let Some(offers) = offers {
+                    // The popup's own closure runs only while the menu is open,
+                    // which is what keeps the release list from being built per
+                    // frame for every quiet section.
+                    egui::Popup::context_menu(&label).show(|ui| {
+                        if let Some(chosen) = release_menu(ui, &offers, "") {
+                            action = Some(RowAction::Release(name.clone(), chosen));
+                            ui.close();
+                        }
+                    });
+                }
             });
         }
         action
+    }
+
+    /// Acting on what a row answered with: the marks open the editor, a release
+    /// pick rewrites the source's rows. The drawing loop collects these while
+    /// the rows are borrowed and hands them over once the grid has let go.
+    fn row_action(&mut self, action: RowAction, model: &ConfigModel) {
+        match action {
+            RowAction::Edit(name) => {
+                self.editor = match model.find(&name) {
+                    Some(section) => Editor::Edit(name, SourceForm::from_source(section)),
+                    // A row whose section is gone (edited away in this very
+                    // frame) opens nothing.
+                    None => Editor::Closed,
+                };
+            }
+            RowAction::Delete(name) => self.editor = Editor::ConfirmDelete(name),
+            RowAction::Release(source, label) => self.pick_release(&source, &label),
+        }
     }
 
     /// Write the model and restart the check against it. The typed sources are
@@ -1143,6 +1640,10 @@ impl SelectionApp {
         self.entries.clear();
         self.families.clear();
         self.chosen.clear();
+        // The releases belong to the sources of the check that built them; the
+        // new file's sources have their own, and the fetch is on its way.
+        self.offered.clear();
+        self.releases = Arc::new(HashMap::new());
         {
             let mut progress = self.progress.lock().unwrap_or_else(|guard| guard.into_inner());
             progress.phase = Phase::Loading;
@@ -1216,40 +1717,13 @@ impl SelectionApp {
         // Rows that offer exactly the same versions are given a family, and
         // the family gets a single dropdown that switches all of its rows.
         let mut families: Vec<VersionFamily> = Vec::new();
-        let mut by_labels: HashMap<(String, Vec<String>), usize> = HashMap::new();
-        for (index, entry) in entries.iter_mut().enumerate() {
-            if entry.versions.is_empty() {
-                continue;
-            }
-            let labels: Vec<String> = entry
-                .versions
-                .iter()
-                .map(|version| version_cell_label(version, false))
-                .collect();
-            let key = (entry.file.source_name.clone(), labels.clone());
-            match by_labels.get(&key) {
-                Some(family) => {
-                    let family = *family;
-                    if let Some(family) = families.get_mut(family) {
-                        family.rows.push(index);
-                    }
-                    entry.family = Some(family);
-                }
-                None => {
-                    by_labels.insert(key, families.len());
-                    families.push(VersionFamily {
-                        rows: vec![index],
-                        labels,
-                        picked: entry.version_index,
-                    });
-                    entry.family = Some(families.len() - 1);
-                }
-            }
-        }
+        assign_families(&mut entries, &mut families, 0);
 
         SelectionApp {
             entries,
             families,
+            offered: version_map.clone(),
+            releases: Arc::new(releases_of_sources(&job.sources, &version_map)),
             job,
             result,
             cancel,
@@ -1537,11 +2011,32 @@ impl SelectionApp {
     /// The rows for the files the sources offered. `SelectionApp::new` is the
     /// code that builds rows and version families, so the window hands it the
     /// empty list at start-up and the full list when the fetch lands, and keeps
-    /// the two fields it worked out.
+    /// the two fields it worked out. The version map goes to the app's own
+    /// fields with it: the rows are the newest files, and the map is every
+    /// version the sources named, which is what a right-click menu offers.
     fn adopt_rows(&mut self, entries: Vec<PendingFile>, versions: HashMap<(String, String), Vec<PendingFile>>) {
-        let built = SelectionApp::new(entries, versions, Arc::clone(&self.job), Arc::clone(&self.result), Arc::clone(&self.cancel), Arc::clone(&self.progress), Arc::clone(&self.load), self.model.clone(), false, false);
+        let built = SelectionApp::new(entries, versions.clone(), Arc::clone(&self.job), Arc::clone(&self.result), Arc::clone(&self.cancel), Arc::clone(&self.progress), Arc::clone(&self.load), self.model.clone(), false, false);
         self.entries = built.entries;
         self.families = built.families;
+        self.offered = versions;
+        self.releases = Arc::new(releases_of_sources(&self.job.sources, &self.offered));
+    }
+
+    /// Points the rows of one source at one of its repository's releases, and
+    /// says what the pick did in the strip.
+    fn pick_release(&mut self, source: &str, label: &str) {
+        let (switched, added, rows) = pick_release(
+            &mut self.entries,
+            &mut self.families,
+            &self.releases,
+            &self.offered,
+            source,
+            label,
+        );
+        log::info(&format!(
+            "[{source}] {label}: {switched} row(s) switched, {added} row(s) added, \
+             {rows} row(s) showing."
+        ));
     }
 
     fn start_download(&mut self, chosen: Vec<usize>) {
@@ -1990,36 +2485,41 @@ impl App for SelectionApp {
                         }
                         ui.label("No new artifacts.");
                         // The sections are all reachable here: none of them has
-                        // rows, so the list below is the whole file.
+                        // rows, so the list below is the whole file. An actions
+                        // source has the releases of its repository to offer even
+                        // with no rows of its own, and its right-click is the way
+                        // in.
                         let model = self.model.clone();
-                        if let Some((name, is_edit)) = self.quiet_list(ui, &model, &[]) {
-                            self.editor = if is_edit {
-                                match model.find(&name) {
-                                    Some(section) => {
-                                        Editor::Edit(name, SourceForm::from_source(section))
-                                    }
-                                    None => Editor::Closed,
-                                }
-                            } else {
-                                Editor::ConfirmDelete(name)
-                            };
+                        if let Some(action) = self.quiet_list(ui, &model, &[]) {
+                            self.row_action(action, &model);
+                            ui.ctx().request_repaint();
                         }
                         return;
                     }
 
                     ui.label(format!("{} new artifact(s)", self.entries.len()));
-                    ui.label("Pick an older version in the version column to download that instead.");
+                    ui.label("Pick an older version in the version column to download that instead. \
+                              Right-click a source for the releases of its repository.");
 
                     // Picking a version changes rows, so the picks are
                     // collected while drawing and applied once the list is
                     // rendered. The same pattern serves the row's trash and
-                    // pencil: a click is remembered, and the editor opens
-                    // when the grid has let go of the entries.
+                    // pencil, and the release menu: a click is remembered, and
+                    // the rows are rewritten when the grid has let go of them.
                     let mut picks: Vec<(usize, usize)> = Vec::new();
-                    let mut row_action: Option<(String, bool)> = None;
+                    let mut row_action: Option<RowAction> = None;
                     // The rows ask the model for the section a name edits,
                     // and the drawing loop already borrows the app.
                     let model = self.model.clone();
+                    // Which release each source's rows show, so the menus can
+                    // mark the entry that is already on screen.
+                    let shown_releases = source_picks(&self.entries, &self.families);
+                    // The menus are read-only while the rows are being drawn, so
+                    // the list comes along as one shared reference.
+                    let releases = Arc::clone(&self.releases);
+                    // A press on a source name opens its repository's page, and
+                    // the name's repository lives in the job the rows came from.
+                    let job = Arc::clone(&self.job);
                     // The marks ride the first row of each source only: the
                     // rows of one source stand under one section, and the
                     // marks above its name answer for all of them.
@@ -2073,14 +2573,92 @@ impl App for SelectionApp {
                                                     paint_pencil,
                                                 );
                                                 if trash {
-                                                    row_action = Some((source.clone(), false));
+                                                    row_action =
+                                                        Some(RowAction::Delete(source.clone()));
                                                 }
                                                 if edit {
-                                                    row_action = Some((source, true));
+                                                    row_action = Some(RowAction::Edit(source));
                                                 }
                                             }
                                         });
-                                        ui.label(entry.file.source_name.clone());
+                                        // The source cell is the row's handle on
+                                        // the releases of its repository: a
+                                        // right-click lists them, and picking one
+                                        // points every row of the source at that
+                                        // release. The cell is named for the row's
+                                        // artifact, so the menu has one id per row
+                                        // and does not move when the rows above it
+                                        // change.
+                                        let name = entry.file.source_name.clone();
+                                        let offers = releases.get(&name.to_lowercase()).cloned();
+                                        let shown = shown_releases
+                                            .get(&name.to_lowercase())
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        ui.push_id((name.as_str(), entry.file.group_key.as_str()), |ui| {
+                                            // The cell keeps the list's fixed
+                                            // source width: a truncating label
+                                            // asks for as little as it can get
+                                            // away with, and a grid column that
+                                            // follows it would collapse. The
+                                            // cell, not the text, takes the
+                                            // pointer: a label's own rect is
+                                            // only as wide as the glyphs in it,
+                                            // so a name of six letters would
+                                            // answer a click across thirty
+                                            // points of a column that is five
+                                            // times that. Nothing is selectable
+                                            // here - selecting a source's name
+                                            // is nobody's aim, and a selectable
+                                            // label senses the pointer over its
+                                            // text and would swallow the click
+                                            // the cell is meant to answer.
+                                            let (cell, name_cell) = ui.allocate_at_least(
+                                                egui::vec2(ROW_SOURCE_WIDTH, ROW_CELL_HEIGHT),
+                                                egui::Sense::click(),
+                                            );
+                                            ui.put(
+                                                cell,
+                                                egui::Label::new(name.clone())
+                                                    .selectable(false)
+                                                    .halign(egui::Align::LEFT)
+                                                    .truncate()
+                                                    .show_tooltip_when_elided(true),
+                                            );
+                                            // Only a source with releases to
+                                            // show says what a right-click
+                                            // answers, and only one naming a
+                                            // repository what a press opens.
+                                            let repo = repository_url(
+                                                &job.sources,
+                                                &job.config,
+                                                &name,
+                                            );
+                                            let tip =
+                                                source_name_tip(offers.is_some(), repo.is_some());
+                                            let name_cell = match tip {
+                                                Some(tip) => name_cell.on_hover_text(tip),
+                                                None => name_cell,
+                                            };
+                                            if name_cell.clicked() {
+                                                if let Some(url) = repo {
+                                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                                }
+                                            }
+                                            if let Some(offers) = offers {
+                                                // The menu's closure runs only
+                                                // while the menu is open, so a
+                                                // long release list is not measured
+                                                // on every frame.
+                                                egui::Popup::context_menu(&name_cell).show(|ui| {
+                                                    if let Some(chosen) = release_menu(ui, &offers, &shown) {
+                                                        row_action =
+                                                            Some(RowAction::Release(name.clone(), chosen));
+                                                        ui.close();
+                                                    }
+                                                });
+                                            }
+                                        });
                                         let size = match entry.file.size {
                                             Some(bytes) => format_bytes(bytes),
                                             None => "size unknown".to_string(),
@@ -2138,17 +2716,8 @@ impl App for SelectionApp {
                             }
                         });
 
-                    if let Some((name, is_edit)) = row_action {
-                        self.editor = if is_edit {
-                            match model.find(&name) {
-                                Some(section) => Editor::Edit(name, SourceForm::from_source(section)),
-                                // A row whose section is gone (edited away in
-                                // this very frame) opens nothing.
-                                None => Editor::Closed,
-                            }
-                        } else {
-                            Editor::ConfirmDelete(name)
-                        };
+                    if let Some(action) = row_action {
+                        self.row_action(action, &model);
                         ui.ctx().request_repaint();
                     }
 
@@ -2451,9 +3020,661 @@ pub fn run_gui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{TimeZone, Utc};
 
     fn empty_model() -> ConfigModel {
         ConfigModel { path: String::new(), header: String::new(), sources: Vec::new() }
+    }
+
+    /// The config a window is drawn with: the public api, so a source's page
+    /// reads as github.com's, and nothing else at its default.
+    fn menu_config() -> AppConfig {
+        AppConfig {
+            base_directory: String::new(),
+            default_out_dir: String::new(),
+            github_api_url: "https://api.github.com".to_string(),
+            keyring_service: "saishin".to_string(),
+            window_centered: false,
+            close_on_finish: false,
+            gui: crate::config::GuiMode::Off,
+            releases: 10,
+            sources: Vec::new(),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // The window, drawn with no display.
+    //
+    // egui's input loop runs on its own: hand it the events a hand on a mouse
+    // sends and it reports what it drew. What it drew is read from the
+    // accessibility tree, which names every widget it exposes and says where,
+    // so a test can find the source cell of a row, right-click it, and ask
+    // whether the menu arrived - and where. A click on a menu's row is a click
+    // on a rect, and the rows the window ends up with is the answer.
+    // ---------------------------------------------------------------------
+
+    /// One thing the window showed, as the accessibility tree named it, and the
+    /// rect it took. `rect` is the whole reason to read the tree at all: a
+    /// menu that exists only off screen is a menu nobody can read.
+    #[derive(Debug, Clone)]
+    struct Mark {
+        name: String,
+        rect: egui::Rect,
+    }
+
+    impl Mark {
+        /// The name the tree gives this node: a button is named by its label,
+        /// a plain text by its value, a menu by the name it was given.
+        fn named(node: &egui::accesskit::Node) -> Option<String> {
+            node.label()
+                .or(node.value())
+                .or(node.description())
+                .map(|name| name.to_string())
+        }
+    }
+
+    struct Window {
+        ctx: egui::Context,
+        app: SelectionApp,
+        time: f64,
+        /// What the last frame produced: the tree, and the urls it asked for.
+        last: Option<egui::FullOutput>,
+    }
+
+    impl Window {
+        fn new(app: SelectionApp) -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            Self { ctx, app, time: 0.0, last: None }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(WINDOW_WIDTH, WINDOW_HEIGHT),
+                )),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            };
+            self.time += 1.0 / 60.0;
+            let mut frame = eframe::Frame::_new_kittest();
+            let ctx = self.ctx.clone();
+            let out = ctx.run_ui(input, |ui| self.app.ui(ui, &mut frame));
+            // Nothing tessellates the shapes here, so the texture work egui
+            // hands out has no one to take it; say it is spent, as a renderer
+            // that painted it would.
+            let mut out = out;
+            out.textures_delta.clear();
+            out.shapes.clear();
+            self.last = Some(out);
+        }
+
+        fn idle(&mut self) {
+            self.frame(Vec::new());
+        }
+
+        /// Every named node of the last frame.
+        fn marks(&self) -> Vec<Mark> {
+            let Some(update) = self
+                .last
+                .as_ref()
+                .and_then(|out| out.platform_output.accesskit_update.as_ref())
+            else {
+                return Vec::new();
+            };
+            update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    let name = Mark::named(node)?;
+                    let b = node.bounds()?;
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    );
+                    Some(Mark { name, rect })
+                })
+                .collect()
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.marks().iter().any(|mark| mark.name == name)
+        }
+
+        /// A right-click at `pos`, as the OS sends it: a press in one frame,
+        /// the release in the next.
+        fn right_click(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(pos, egui::PointerButton::Secondary, true)]);
+            self.frame(vec![button(pos, egui::PointerButton::Secondary, false)]);
+        }
+
+        /// A left-click at `pos`, sent the same way.
+        fn left_click(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(pos, egui::PointerButton::Primary, true)]);
+            self.frame(vec![button(pos, egui::PointerButton::Primary, false)]);
+        }
+
+        /// The urls the last frame asked the OS to open, in order.
+        fn opened(&self) -> Vec<String> {
+            self.last
+                .as_ref()
+                .map(|out| {
+                    out.platform_output
+                        .commands
+                        .iter()
+                        .filter_map(|command| match command {
+                            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// One file of one workflow run: the label is the run's number, and the date
+    /// is what the menu's order is built on.
+    fn run_file(source: &str, group: &str, run: &str, day: i64) -> PendingFile {
+        PendingFile {
+            source_name: source.to_string(),
+            url: format!("https://example.invalid/{source}/{group}/{run}/download"),
+            link_url: format!("https://example.invalid/{source}/actions/runs/{run}"),
+            file_name: format!("{group}.zip"),
+            group_key: group.to_string(),
+            version_label: run.to_string(),
+            size: Some(1024),
+            release_tag: run.to_string(),
+            changelog: String::new(),
+            published_at: Some(Utc.timestamp_opt(day, 0).unwrap()),
+            json_accept: false,
+            destination: format!("/tmp/{group}.zip"),
+            from_release: false,
+            overwrite: false,
+        }
+    }
+
+    /// One asset of one GitHub release: the label is the release's tag, it says
+    /// where it came from, which is all the right-click menu reads, and its link
+    /// is the release's page, the way the rows the check builds are made.
+    fn release_file(source: &str, group: &str, tag: &str, day: i64) -> PendingFile {
+        PendingFile {
+            from_release: true,
+            link_url: format!("https://example.invalid/{source}/releases/tag/{tag}"),
+            ..run_file(source, group, tag, day)
+        }
+    }
+
+    /// Two assets of one release, as a repository publishes them: same tag, same
+    /// date, two group keys.
+    fn release_group(source: &str, tag: &str, day: i64) -> Vec<PendingFile> {
+        vec![release_file(source, "dmdext", tag, day), release_file(source, "dmdserver", tag, day)]
+    }
+
+    /// Two artifacts of one run, as a workflow uploads them: same run number,
+    /// same date, two group keys.
+    fn run_group(source: &str, run: &str, day: i64) -> Vec<PendingFile> {
+        vec![run_file(source, "dmdext", run, day), run_file(source, "dmdserver", run, day)]
+    }
+
+    /// **One release, one menu entry.** A release's assets arrive as separate
+    /// version groups, so a release carrying two of the source's files would be
+    /// listed twice if the menu read the groups straight, and picking it would
+    /// add the same release twice.
+    #[test]
+    fn a_release_with_several_assets_is_one_offer_with_both_files() {
+        let offers = release_offers(&[release_group("builds", "v2", 4100)]);
+        assert_eq!(offers.len(), 1, "the menu lists releases, not assets");
+        assert_eq!(offers[0].label, "v2");
+        assert_eq!(offers[0].files.len(), 2, "the pick has to bring both files");
+        // The same file listed in two groups (a shared url) is one file.
+        let twice = vec![
+            vec![release_file("builds", "dmdext", "v2", 4100)],
+            vec![release_file("builds", "dmdext", "v2", 4100)],
+        ];
+        assert_eq!(release_offers(&twice)[0].files.len(), 1);
+    }
+
+    /// **The menu lists releases, not the runs the dropdown already walks.** A
+    /// run's artifacts sit in the same version groups as a release's assets, and
+    /// a run label repeating a tag a row already shows is not a release.
+    #[test]
+    fn the_menu_offers_the_releases_and_leaves_the_runs_to_the_dropdown() {
+        let offers = release_offers(&[
+            run_group("builds", "41", 4100),
+            release_group("builds", "v2", 4000),
+        ]);
+        let labels: Vec<&str> = offers.iter().map(|offer| offer.label.as_str()).collect();
+        assert_eq!(labels, ["v2"], "the run is the dropdown's, not the menu's");
+        assert_eq!(offers[0].files.len(), 2);
+    }
+
+    /// **Newest first**, which is the order the dropdown already uses: the menu
+    /// is read top down, and the release the repository published last is the
+    /// one a pointer stops on.
+    #[test]
+    fn the_release_menu_leads_with_the_newest_release() {
+        // Groups arrive per asset, each newest first, so the newest release of
+        // the second asset sits between two releases of the first.
+        let offers = release_offers(&[
+            release_group("builds", "v3", 3000),
+            release_group("builds", "v1", 1000),
+            release_group("builds", "v2", 2000),
+        ]);
+        let labels: Vec<&str> = offers.iter().map(|offer| offer.label.as_str()).collect();
+        assert_eq!(labels, ["v3", "v2", "v1"], "the date decides, not the tag's face");
+        // A release with no date is the oldest of them: nothing says it is new.
+        let undated = PendingFile {
+            published_at: None,
+            ..release_file("builds", "dmdext", "v9", 0)
+        };
+        let offers = release_offers(&[vec![undated], release_group("builds", "v1", 1000)]);
+        let labels: Vec<&str> = offers.iter().map(|offer| offer.label.as_str()).collect();
+        assert_eq!(labels, ["v1", "v9"]);
+    }
+
+    /// A source of the kind the menu reads, with everything the menu does not
+    /// look at at its default.
+    fn menu_source(name: &str, kind: SourceKind) -> SourceConfig {
+        SourceConfig {
+            name: name.to_string(),
+            kind,
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            tag: "latest".to_string(),
+            private: false,
+            workflow: "CI".to_string(),
+            max_runs: 10,
+            only_successful: true,
+            branch: String::new(),
+            releases: 10,
+            keep: 0,
+            changelog: false,
+            version_suffix: false,
+            urls: Vec::new(),
+            filters: vec!["*.zip".to_string()],
+            out_dir: "out".to_string(),
+            extract: None,
+        }
+    }
+
+    /// **The menu exists for every source that names a repository and whose
+    /// repository published releases**, which is the whole of "even for those who
+    /// say there is no new artifacts": the version groups are built for all of
+    /// them, and the check's verdict on newness has nothing to do with what the
+    /// menu can offer. A `type = github` source is one of them: it is the common
+    /// reason a source reports nothing at all - its newest release is already on
+    /// disk - so it is the source a right-click gets asked of. A `type = url`
+    /// source names no repository, so there is nothing to list.
+    #[test]
+    fn every_source_with_a_repository_gets_a_release_menu() {
+        let sources: Vec<SourceConfig> = vec![
+            menu_source("Builds", SourceKind::Actions),
+            menu_source("quiet", SourceKind::Actions),
+            menu_source("published", SourceKind::GitHub),
+            menu_source("plain", SourceKind::Url),
+        ];
+        let mut offered = HashMap::new();
+        // The actions source's groups carry its runs (the dropdown's) and its
+        // repository's releases (the menu's), as `collect_versions` merges them.
+        offered.insert(("builds".to_string(), "dmdext".to_string()), vec![
+            release_file("builds", "dmdext", "v2", 2000),
+            run_file("builds", "dmdext", "41", 4100),
+        ]);
+        offered.insert(("builds".to_string(), "dmdserver".to_string()), vec![
+            release_file("builds", "dmdserver", "v2", 2000),
+            run_file("builds", "dmdserver", "41", 4100),
+        ]);
+        // A source whose repository publishes nothing has no runs either, so its
+        // groups carry only runs and the menu has nothing to say.
+        offered.insert(("quiet".to_string(), "app".to_string()), run_group("quiet", "41", 4100));
+        // A github source's files are release assets, and its dropdown walks them.
+        offered.insert(("published".to_string(), "app".to_string()), vec![
+            release_file("published", "app", "v2", 2000),
+        ]);
+        // A url source's files name no release, and its kind has no repository.
+        offered.insert(("plain".to_string(), "app".to_string()), vec![release_file("plain", "app", "v2", 2000)]);
+        let menus = releases_of_sources(&sources, &offered);
+        // The keys are lower case, so a row's name finds one whatever the section
+        // spelled it as.
+        let mut keys: Vec<String> = menus.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["builds", "published"]);
+        assert_eq!(menus["builds"].len(), 1);
+        // A source whose groups carry no release has no menu to open, a github
+        // source's releases are the menu's, and a url source is out for want of
+        // a repository.
+        assert!(!menus.contains_key("quiet"), "no release, no menu");
+        assert_eq!(menus["published"][0].label, "v2");
+        assert!(!menus.contains_key("plain"), "a url source names no repository");
+    }
+
+    /// A name answers a press with the repository's page.** The rows' links
+    /// reach one release, and the section names the repository they all came
+    /// from; a press on the source's name is the way to that. A `type = url`
+    /// source has no repository, and a source whose section left `repo` out has
+    /// none either, so those names open nothing.
+    #[test]
+    fn a_press_opens_the_repository_of_a_source_that_names_one() {
+        let mut nameless = menu_source("vague", SourceKind::GitHub);
+        nameless.repo = " ".to_string();
+        let sources = vec![
+            menu_source("Builds", SourceKind::Actions),
+            menu_source("plain", SourceKind::Url),
+            nameless.clone(),
+            menu_source("internal", SourceKind::Actions),
+        ];
+        // The lookup ignores case: a row is named as the section spelled it.
+        assert_eq!(
+            repository_url(&sources, &menu_config(), "BUILDS").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+        assert_eq!(repository_url(&sources, &menu_config(), "plain"), None);
+        assert_eq!(repository_url(&sources, &menu_config(), "vague"), None, "no repo to name");
+        assert_eq!(repository_url(&sources, &menu_config(), "elsewhere"), None, "no such section");
+        // A server's page sits under the same host its api answers on, and the
+        // public api's host names the public site.
+        let mut enterprise = menu_config();
+        enterprise.github_api_url = "https://ghe.example.com/api/v3".to_string();
+        assert_eq!(
+            repository_url(&sources, &enterprise, "internal").as_deref(),
+            Some("https://ghe.example.com/owner/repo")
+        );
+        assert_eq!(
+            repository_url(&sources, &menu_config(), "internal").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+    }
+
+    /// **A pick says itself in the rows it moved.** The menu marks the release
+    /// the rows are on, and it reads that off the rows' own family pick, so a
+    /// pick that left the family's label behind would show the menu pointing at
+    /// the release the rows were on before it.
+    #[test]
+    fn a_picked_release_is_the_release_the_rows_and_the_menu_agree_on() {
+        let versions = release_group("builds", "v2", 2000);
+        let mut entries: Vec<ArtifactEntry> = versions
+            .iter()
+            .map(|file| ArtifactEntry {
+                file: file.clone(),
+                selected: true,
+                versions: vec![file.clone()],
+                version_index: 0,
+                family: None,
+            })
+            .collect();
+        // An older release of the same assets, in the rows' dropdown.
+        for entry in entries.iter_mut() {
+            let group = entry.file.group_key.clone();
+            entry.versions = vec![release_file("builds", &group, "v2", 2000), release_file("builds", &group, "v1", 1000)];
+        }
+        let mut families: Vec<VersionFamily> = Vec::new();
+        assign_families(&mut entries, &mut families, 0);
+        assert_eq!(families.len(), 1, "both rows offer the same releases, so one dropdown");
+
+        // The menu's idea of the release the rows are on.
+        assert_eq!(source_picks(&entries, &families).get("builds").cloned().unwrap(), "v2");
+        // The pick: an older release, on the row that does not draw the dropdown.
+        let older = release_file("builds", "dmdserver", "v1", 1000);
+        set_row_to_version(&mut entries, &mut families, 1, &older);
+        assert_eq!(entries[1].version_index, 1, "the row points at the older release");
+        assert_eq!(families[0].picked, 1, "the dropdown moved with the row");
+        assert_eq!(source_picks(&entries, &families).get("builds").cloned().unwrap(), "v1");
+        // The row that moved has to replace what is at its destination: the
+        // asset's name carries no tag, so the file there is v2's, and it is the
+        // right size for a plain download to call it up to date.
+        assert!(entries[1].file.overwrite, "the moved row overwrites its file");
+        // The row the pick left alone keeps the plain rule, so a stopped run
+        // can start its rows again from where they left off.
+        assert!(!entries[0].file.overwrite, "an untouched row skips what is there");
+        // Naming the version a row already shows is not a move, so it is not a
+        // forced download either.
+        set_row_to_version(&mut entries, &mut families, 1, &older);
+        assert!(entries[1].file.overwrite, "the row is still the moved one");
+        set_row_to_version(&mut entries, &mut families, 0, &release_file("builds", "dmdext", "v2", 2000));
+        assert!(!entries[0].file.overwrite, "naming the version a row shows forces nothing");
+    }
+
+    /// **A dropdown pick moves the same file rule as a release pick.** The
+    /// versions of one artifact all land at one destination name, so the version
+    /// chosen in the dropdown is the file that belongs at that path, and the row
+    /// that switched has to write over what is there.
+    #[test]
+    fn a_dropdown_pick_moves_its_rows_over_their_files() {
+        let mut entries: Vec<ArtifactEntry> = run_group("builds", "41", 4100)
+            .into_iter()
+            .map(|file| ArtifactEntry {
+                file,
+                selected: true,
+                versions: Vec::new(),
+                version_index: 0,
+                family: None,
+            })
+            .collect();
+        for entry in entries.iter_mut() {
+            let group = entry.file.group_key.clone();
+            entry.versions = vec![run_file("builds", &group, "41", 4100), run_file("builds", &group, "40", 4000)];
+        }
+        let mut families: Vec<VersionFamily> = Vec::new();
+        assign_families(&mut entries, &mut families, 0);
+        let family = entries[0].family.expect("the rows share a dropdown");
+
+        // The pick: the older run, for the whole family.
+        apply_picks(&mut entries, &mut families, vec![(family, 1)]);
+        assert_eq!(families[family].picked, 1);
+        for entry in &entries {
+            assert_eq!(entry.file.version_label, "40", "every row of the family moved");
+            assert!(entry.file.overwrite, "a moved row replaces the file at its destination");
+        }
+        // Opening the dropdown and closing it on the version that is already
+        // showing is not a move, and it does not take the word back from a row
+        // a pick moved: the rows still show run 40, so they are still the rows
+        // that have to be written.
+        apply_picks(&mut entries, &mut families, vec![(family, 1)]);
+        for entry in &entries {
+            assert!(entry.file.overwrite, "a moved row keeps its word");
+        }
+        // Back to the newest run: a move, and the row's word is the new one's.
+        apply_picks(&mut entries, &mut families, vec![(family, 0)]);
+        for entry in &entries {
+            assert_eq!(entry.file.version_label, "41");
+            assert!(entry.file.overwrite, "the row that moved to 41 writes 41's file");
+        }
+    }
+
+    /// **A pick throws out the half written pieces of the file it takes
+    /// over.** Asset names carry no tag, so a download of v2 that was stopped
+    /// left its pieces at the very path v1's file belongs at, and a transfer
+    /// resuming from them would put v2's bytes at the front of v1's file. Naming
+    /// v1 is the word that v1's bytes belong there, so the pieces go with the
+    /// pick.
+    #[test]
+    fn a_pick_throws_out_the_pieces_of_the_version_it_replaces() {
+        let dir = std::env::temp_dir().join(format!("saishin-pick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("dmdext.zip").to_string_lossy().to_string();
+        std::fs::write(format!("{destination}.part"), "v2's first bytes").unwrap();
+        for chunk in 0..crate::downloader::PARALLEL_CHUNKS {
+            std::fs::write(format!("{destination}.part.{chunk}"), "a quarter of v2").unwrap();
+        }
+
+        let mut older = release_file("builds", "dmdext", "v1", 1000);
+        older.destination = destination.clone();
+        let mut current = release_file("builds", "dmdext", "v2", 2000);
+        current.destination = destination.clone();
+        let mut entries: Vec<ArtifactEntry> = vec![ArtifactEntry {
+            file: current.clone(),
+            selected: true,
+            versions: vec![current, older.clone()],
+            version_index: 0,
+            family: None,
+        }];
+        let mut families: Vec<VersionFamily> = Vec::new();
+        assign_families(&mut entries, &mut families, 0);
+
+        // The release menu's pick: the row goes from v2 to v1.
+        set_row_to_version(&mut entries, &mut families, 0, &older);
+        assert_eq!(entries[0].file.version_label, "v1");
+        for suffix in (0..=crate::downloader::PARALLEL_CHUNKS).map(|i| format!("{destination}.part.{i}")) {
+            assert!(!std::path::Path::new(&suffix).exists(), "{suffix} outlived the pick");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// **A dropdown pick clears the same pieces.** The dropdown moves rows
+    /// through its own code, so the rule has to hold there too, over the whole
+    /// family at once.
+    #[test]
+    fn a_dropdown_pick_clears_the_pieces_of_every_row_it_moves() {
+        let dir = std::env::temp_dir().join(format!("saishin-family-pick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut entries: Vec<ArtifactEntry> = Vec::new();
+        let mut paths: Vec<String> = Vec::new();
+        for group in ["dmdext", "dmdserver"] {
+            let destination = dir.join(format!("{group}.zip")).to_string_lossy().to_string();
+            std::fs::write(format!("{destination}.part"), "the newer run's bytes").unwrap();
+            paths.push(destination.clone());
+            let newest = run_file("builds", group, "41", 4100);
+            let mut oldest = run_file("builds", group, "40", 4000);
+            oldest.destination = destination.clone();
+            entries.push(ArtifactEntry {
+                file: PendingFile { destination, ..newest.clone() },
+                selected: true,
+                versions: vec![newest, oldest],
+                version_index: 0,
+                family: None,
+            });
+        }
+        let mut families: Vec<VersionFamily> = Vec::new();
+        assign_families(&mut entries, &mut families, 0);
+        let family = entries[0].family.expect("both rows offer the same runs");
+
+        apply_picks(&mut entries, &mut families, vec![(family, 1)]);
+
+        for path in &paths {
+            assert!(
+                !std::path::Path::new(&format!("{path}.part")).exists(),
+                "{path}.part outlived the pick"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// **Rows a pick adds clear the pieces of their own path.** An asset the
+    /// check never offered is on disk at its destination, and the only way a
+    /// piece sits at that path is a transfer that stopped before the end. The
+    /// pick wants the release's bytes there, so the old piece goes, in the added
+    /// rows as in the switched ones.
+    #[test]
+    fn rows_a_pick_adds_clear_the_pieces_of_their_paths() {
+        let dir = std::env::temp_dir().join(format!("saishin-added-pick-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut newest = release_file("builds", "dmdext", "v2", 2000);
+        newest.destination = dir.join("dmdext.zip").to_string_lossy().to_string();
+        let mut added = release_file("builds", "dmdserver", "v2", 2000);
+        added.destination = dir.join("dmdserver.zip").to_string_lossy().to_string();
+        let added_path = added.destination.clone();
+        std::fs::write(format!("{added_path}.part"), "bytes of a stopped transfer").unwrap();
+        std::fs::write(format!("{added_path}.part.0"), "a quarter").unwrap();
+
+        // The source has a row for one asset; the release carries a second the
+        // check never offered, because that file was on disk.
+        let mut entries: Vec<ArtifactEntry> = vec![ArtifactEntry {
+            file: newest.clone(),
+            selected: true,
+            versions: vec![newest],
+            version_index: 0,
+            family: None,
+        }];
+        let mut families: Vec<VersionFamily> = Vec::new();
+        assign_families(&mut entries, &mut families, 0);
+        let mut offered: HashMap<(String, String), Vec<PendingFile>> = HashMap::new();
+        offered.insert(("builds".to_string(), "dmdext".to_string()), vec![release_file("builds", "dmdext", "v2", 2000)]);
+        offered.insert(("builds".to_string(), "dmdserver".to_string()), vec![added.clone()]);
+        let menus = releases_of_sources(&[menu_source("builds", SourceKind::Actions)], &offered);
+
+        let (switched, added_rows, rows) =
+            pick_release(&mut entries, &mut families, &menus, &offered, "builds", "v2");
+
+        assert_eq!((switched, added_rows, rows), (1, 1, 2), "one row switched, one added");
+        // The added row is on screen, checked, and told to write its file.
+        let row = entries
+            .iter()
+            .find(|entry| entry.file.group_key == "dmdserver")
+            .expect("the release's second asset became a row");
+        assert!(row.selected, "a picked row is a row to download");
+        assert!(row.file.overwrite, "the picked row replaces what is at its path");
+        assert_eq!(row.versions.len(), 1, "the new row's dropdown names its versions");
+        assert!(
+            !std::path::Path::new(&format!("{added_path}.part")).exists(),
+            "the piece of the stopped transfer is gone"
+        );
+        assert!(
+            !std::path::Path::new(&format!("{added_path}.part.0")).exists(),
+            "so are the chunks"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// **Rows added by a pick join the dropdowns on screen without renumbering
+    /// them.** A run's artifacts that never became rows arrive as new rows, and
+    /// they offer the same runs as the rows beside them, so they read as one
+    /// dropdown - the families already built have to keep their indices.
+    #[test]
+    fn rows_a_pick_adds_join_the_families_already_on_screen() {
+        // A release source's row, so a family index is already taken.
+        let mut entries: Vec<ArtifactEntry> = vec![ArtifactEntry {
+            file: run_file("app", "app", "1.2", 1200),
+            selected: true,
+            versions: vec![run_file("app", "app", "1.2", 1200)],
+            version_index: 0,
+            family: None,
+        }];
+        let mut families: Vec<VersionFamily> = Vec::new();
+        assign_families(&mut entries, &mut families, 0);
+        let existing = entries[0].family.expect("the row has a dropdown");
+
+        // The pick adds the run's second artifact, which offers the same runs.
+        entries.push(ArtifactEntry {
+            file: run_file("builds", "dmdserver", "41", 4100),
+            selected: true,
+            versions: run_group("builds", "41", 4100)
+                .into_iter()
+                .filter(|file| file.group_key == "dmdserver")
+                .collect(),
+            version_index: 0,
+            family: None,
+        });
+        entries.push(ArtifactEntry {
+            file: run_file("builds", "dmdext", "41", 4100),
+            selected: true,
+            versions: run_group("builds", "41", 4100)
+                .into_iter()
+                .filter(|file| file.group_key == "dmdext")
+                .collect(),
+            version_index: 0,
+            family: None,
+        });
+        assign_families(&mut entries, &mut families, 1);
+        assert_eq!(entries[0].family, Some(existing), "the row on screen keeps its dropdown");
+        assert_eq!(families.len(), 2, "the release keeps its dropdown, the run's artifacts take one between them");
+        // The added rows share one dropdown: the same source, the same labels.
+        assert_eq!(entries[1].family, entries[2].family);
+        assert_eq!(families[entries[1].family.expect("family")].rows.len(), 2);
+        // A source's rows never join another source's dropdown.
+        assert_ne!(entries[0].family, entries[1].family);
     }
 
     #[test]
@@ -2703,5 +3924,257 @@ mod tests {
     #[test]
     fn the_header_word_is_the_apps_name() {
         assert_eq!(HEADER_WORD.chars().count(), 2);
+    }
+
+    // -----------------------------------------------------------------
+    // The window drawn with no display: what a hand on a mouse answers.
+    // -----------------------------------------------------------------
+
+    /// One actions source with a repository, as the ini would spell it.
+    fn repo_source(name: &str) -> SourceConfig {
+        let mut source = menu_source(name, SourceKind::Actions);
+        source.owner = "acme".to_string();
+        source.repo = "widgets".to_string();
+        source
+    }
+
+    /// The whole window, drawn with no display: two rows from `builds`, one of
+    /// its workflow runs and one of its releases, nothing new from `quiet`, and
+    /// releases both sources can offer. The quiet source is a `github` one, as
+    /// most of a real file's quiet sources are: its releases are the reason it
+    /// is quiet, its newest release is already on disk.
+    fn menu_window() -> Window {
+        let entries = vec![
+            run_file("builds", "dmdext", "42", 5000),
+            release_file("builds", "dmdserver", "v2", 2000),
+        ];
+        let mut offered: HashMap<(String, String), Vec<PendingFile>> = HashMap::new();
+        offered.insert(
+            ("builds".to_string(), "dmdext".to_string()),
+            vec![
+                run_file("builds", "dmdext", "42", 5000),
+                release_file("builds", "dmdext", "v2", 2000),
+            ],
+        );
+        offered.insert(
+            ("quiet".to_string(), "dmdext.zip".to_string()),
+            vec![
+                release_file("quiet", "dmdext.zip", "v9", 3000),
+                release_file("quiet", "dmdext.zip", "v2", 2000),
+            ],
+        );
+        let mut plain = menu_source("plain", SourceKind::Url);
+        plain.urls = vec!["https://example.invalid/plain.zip".to_string()];
+        // The quiet source is a `type = github` one: that kind is the source
+        // that goes quiet, because its newest release is what the check found
+        // already on disk.
+        let mut quiet = menu_source("quiet", SourceKind::GitHub);
+        quiet.owner = "acme".to_string();
+        quiet.repo = "widgets".to_string();
+        let job = Arc::new(GuiJob {
+            sources: vec![
+                repo_source("builds"),
+                quiet,
+                plain,
+            ],
+            config: menu_config(),
+            token: None,
+            options: Options::default(),
+        });
+        let model = ConfigModel {
+            path: String::new(),
+            header: String::new(),
+            sources: vec![
+                EditableSource { name: "builds".to_string(), pairs: Vec::new() },
+                EditableSource { name: "quiet".to_string(), pairs: Vec::new() },
+                EditableSource { name: "plain".to_string(), pairs: Vec::new() },
+            ],
+        };
+        Window::new(SelectionApp::new(
+            entries,
+            offered,
+            job,
+            Arc::new(GuiResult { updated: Mutex::new(Vec::new()) }),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(GuiProgress {
+                phase: Phase::Selecting,
+                done: 0,
+                total: 0,
+                message: String::new(),
+                heading: String::new(),
+                rows: Vec::new(),
+                partials: Vec::new(),
+                answer: String::new(),
+            })),
+            Arc::new(Mutex::new(LoadState::Working)),
+            model,
+            false,
+            false,
+        ))
+    }
+
+    /// **A right-click on a source that reported nothing new answers with its
+    /// releases.** The list under the table is where such a source stands, and
+    /// the line there says "right-click for releases", so the click has to
+    /// answer where those words are: a source whose row of text is thirty points
+    /// of name, with the rest of the line dead, fails every user who obeys the
+    /// words. A `type = github` source is the common case, because a github
+    /// source goes quiet the moment its newest release lands on disk.
+    #[test]
+    fn a_right_click_on_a_quiet_source_lists_its_releases() {
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let line = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name.starts_with("quiet"))
+            .expect("the quiet source stands under the table");
+        assert!(
+            line.rect.width() > 200.0,
+            "the name and the words beside it are one target, not the name alone: {line:?}"
+        );
+        // A right-click on the words, where a reader's pointer is: the middle of
+        // the line, well past the name alone.
+        let words = egui::pos2(line.rect.min.x + 200.0, line.rect.center().y);
+        assert!(words.x > 200.0, "the click is over the words, not the name");
+        window.right_click(words);
+        window.idle();
+        assert!(window.has("v9") && window.has("v2"), "the repository's releases are listed");
+
+        // Picking one brings the release's files in as rows, which is the whole
+        // point: the check offered none of them, so the menu is the only way to
+        // them.
+        let v9 = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name == "v9")
+            .expect("a release to pick");
+        window.left_click(v9.rect.center());
+        let rows: Vec<String> = window
+            .app
+            .entries
+            .iter()
+            .filter(|entry| entry.file.source_name == "quiet")
+            .map(|entry| entry.file.version_label.clone())
+            .collect();
+        assert_eq!(rows, ["v9"], "the picked release became the source's row");
+        let row = window
+            .app
+            .entries
+            .iter()
+            .find(|entry| entry.file.source_name == "quiet")
+            .expect("the row");
+        assert!(row.selected, "a row a pick brought in is a row to download");
+        assert!(row.file.overwrite, "its bytes replace what is on disk");
+    }
+
+    /// **A row's source cell answers a right-click across the whole cell**, not
+    /// only across the drawn name. The cell is a fixed width, and a source named
+    /// "builds" fills a third of it, so a pointer resting in the empty space of
+    /// the column - where a reader aims at a column - has to open the menu too.
+    #[test]
+    fn a_right_click_on_the_wide_end_of_a_source_cell_lists_its_releases() {
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let name = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name == "builds")
+            .expect("the row's source cell");
+        for dx in [5.0, 75.0, 145.0] {
+            let far = egui::pos2(name.rect.min.x + dx, name.rect.center().y);
+            assert!(
+                far.x < name.rect.max.x,
+                "the click stays inside the cell's own width"
+            );
+            let mut probe = menu_window();
+            probe.idle();
+            probe.idle();
+            probe.right_click(far);
+            probe.idle();
+            assert!(
+                probe.has("v2"),
+                "a right-click {dx} points into the cell listed the releases: {name:?}"
+            );
+        }
+    }
+
+    /// **A press on a source's name opens the repository's page.** The rows'
+    /// links reach one release each; the name is the handle on where all of them
+    /// came from. A source naming no repository - a `type = url` section - opens
+    /// nothing, and the right-click is untouched by the press.
+    #[test]
+    fn a_press_on_a_source_name_opens_its_repository() {
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let marks = window.marks();
+        let cell = marks
+            .iter()
+            .find(|mark| mark.name == "builds")
+            .expect("the row's source cell");
+        window.left_click(cell.rect.center());
+        assert_eq!(window.opened(), ["https://github.com/acme/widgets"]);
+
+        // The quiet list answers a press the same way.
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let line = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name.starts_with("quiet"))
+            .expect("the quiet source");
+        window.left_click(line.rect.center());
+        assert_eq!(window.opened(), ["https://github.com/acme/widgets"]);
+
+        // A url source names no repository, so its name opens nothing.
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let plain = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name.starts_with("plain"))
+            .expect("the url source");
+        window.left_click(plain.rect.center());
+        assert_eq!(window.opened(), Vec::<String>::new());
+    }
+
+    /// **A press on a row's file link opens that release's page**, and a workflow
+    /// run's file opens the run's page. The link's url is built with the row, and
+    /// egui asks the OS for a browser by itself; the app has to hand the request
+    /// over, which is what eframe's `links` feature is for. Without it egui-winit
+    /// logs that the feature is off and drops the request, so a click does
+    /// nothing at all - a link that goes nowhere looks like a broken row.
+    #[test]
+    fn a_press_on_a_file_link_opens_the_page_of_its_release_or_run() {
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let link = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name == "dmdext.zip")
+            .expect("the row's file link");
+        window.left_click(link.rect.center());
+        assert_eq!(window.opened(), ["https://example.invalid/builds/actions/runs/42"]);
+
+        // A row carrying a release asset reaches that release's page.
+        let mut window = menu_window();
+        window.idle();
+        window.idle();
+        let link = window
+            .marks()
+            .into_iter()
+            .find(|mark| mark.name == "dmdserver.zip")
+            .expect("the release row's file link");
+        window.left_click(link.rect.center());
+        assert_eq!(
+            window.opened(),
+            ["https://example.invalid/builds/releases/tag/v2"]
+        );
     }
 }

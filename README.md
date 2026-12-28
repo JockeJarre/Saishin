@@ -490,7 +490,7 @@ doubled `\\` now stays doubled, which Windows also accepts.)
 | `gui` | `off` | Which entry point opens the selection window when the command line says nothing: `off`, `launcher` (the icon's `saishin`, double-clicked), `cli` (a terminal `saishin-cli`) or `always`. `true` is `launcher` and `false` is `off`. `--gui` and `--no-gui` win over this key |
 | `close_on_finish` | `false` | `false` keeps the window open when the run ends, on its end state with an **OK** button, so the log strip stays readable. `true` closes the window as soon as the run ends. A run that leaves a half
 downloaded file asks about it first, which keeps the window open |
-| `releases` | `10` | How many recent releases, or workflow runs, the `--gui` version dropdown offers per artifact. A source may override it |
+| `releases` | `10` | How many recent releases, or workflow runs, the `--gui` version dropdown offers per artifact, and how far back a source's right-click release menu reaches. A source may override it |
 
 A `[general]` section from an older build may still name `notify`, `sound` and
 `sound_player`. Those keys started a desktop toast and a sound player, the two
@@ -504,10 +504,10 @@ key with no field is ignored, so an older file loads unchanged.
 | --- | --- | --- |
 | `type` | *(required)* | `github` or `url` |
 | `out` | `out_dir` | Download directory for this source |
-| `filters` | *(all)* | Comma-separated globs matched against the file name; a glob prefixed with `!` excludes matches |
+| `filters` | *(all)* | Comma-separated globs matched against the file name; a glob prefixed with `!` excludes matches. For actions sources every glob also reads with a `*` added, so `*.zip` and `dmdext` both take the artifact `dmdext` (see [`type = actions`](#type--actions)) |
 | `changelog` | `false` | Write the release description to `<artifact>.txt` next to each downloaded file (github sources) |
 | `version_suffix` | `false` | Rename downloads to `<stem>-<tag><ext>` so same-name artifacts keep one file per version (release tag, or run number for actions) |
-| `releases` | `10` | Number of recent releases, or workflow runs, offered in the `--gui` version dropdown. Overrides `[general] releases` for this source |
+| `releases` | `10` | Number of recent releases, or workflow runs, offered in the `--gui` version dropdown; for an actions source also how far back its right-click release menu reaches. Overrides `[general] releases` for this source |
 
 ### `type = github`
 
@@ -543,8 +543,11 @@ has to be a classic token — `public_repo` is the smallest scope that works (se
 [Authentication](#authentication)). Each run contributes its artifacts; `filters`
 match the **artifact name**, and the downloaded file is
 that name plus `.zip` when it does not already end in `.zip` — GitHub hands out an
-artifact as a zip named after it. Expired artifacts are skipped. The timestamp a
-file's freshness is judged by is the run's creation date.
+artifact as a zip named after it. Because the name and the file differ by that
+extension, each pattern of an actions source is also read with a `*` added to it,
+so `*.zip` matches the artifact `dmdext` (it arrives as `dmdext.zip`) and a `!`
+pattern excludes on both sides of the extension. Expired artifacts are skipped.
+The timestamp a file's freshness is judged by is the run's creation date.
 
 ```ini
 [saishin_builds]
@@ -814,9 +817,10 @@ because a window that closes itself cannot ask.
 ### Picking an older version
 
 The **version** column holds a dropdown over the last `releases` releases of an
-artifact — release tags for `type = github`, recent workflow runs for
-`type = actions`. Rows still show only artifacts that are new; the dropdown is
-how you deliberately download an older version of one of them.
+artifact — release tags for `type = github`, and for `type = actions` its recent
+workflow runs *and* the releases of its repository, newest first. Rows still
+show only artifacts that are new; the dropdown is how you deliberately download
+an older version of one of them.
 
 Versions are matched across releases by name with the version, the build number
 and the commit removed, so a project that names its assets
@@ -834,8 +838,66 @@ no versions and show the file name as a label.
 
 The window lists versions only for the artifacts it already knows about, so
 the extra GitHub calls are made on this path alone: the newest `releases`
-releases, or `releases` workflow runs with their artifacts, fetched in
-parallel while the list is being built. CLI runs never make them.
+releases, or `releases` workflow runs with their artifacts **and** the newest
+`releases` releases of the repository, fetched while the list is being built.
+CLI runs never make them.
+
+### Right-clicking a source's releases
+
+The version dropdown only reaches an artifact the list already carries a row
+for, and a row appears only for a file that is new. Right-click the **source**
+cell of a row — the whole cell answers, not only the drawn name — or the line of
+a source in the "no new artifacts" list, and a menu lists the recent releases of
+that source's repository, newest first, with the number of the source's files
+each release carries. Picking one makes that release the source's rows: every
+row of the source whose artifact the release published is switched to that
+release's asset, and an asset of the release that was up to date — so never
+became a row — is added as one, checked. The rows of other sources are left
+alone.
+
+A source that reported nothing new is the case the menu was built for: its
+repository's releases are in the version groups even when none of them became a
+row. The menu is built from what the version dropdown already fetched, so it
+needs no calls of its own. Every source naming a repository answers a
+right-click, so both `type = github` and `type = actions` sections have a menu —
+a github source is the common one that reports nothing new, because its newest
+release is already on disk. A source whose repository published no release in
+the `releases` window gets no menu, and a `type = url` section gets none: it
+names no repository.
+
+Pressing a source's name opens its repository's page in the browser, in the
+table and in the "no new artifacts" list alike, and a file's hyperlink opens the
+page of the release, workflow run, or source page that file came from. A
+`type = url` section names no repository, so its source name opens nothing.
+
+The source's `filters` decide which of a release's assets the source's rows can
+offer, widened by a `*` at the end of every pattern: `dmdext` takes the asset
+`dmdext.zip`, and a `!` exclusion widens the same way so it stays as sharp as
+the include beside it. A pattern is read against an asset's published name, so
+a filter of `*.zip` is not widened into a `notes.txt` asset. A workflow
+*artifact* is the other half of an actions source, and it is read on both sides
+of the `.zip` GitHub's artifact zip adds: `*.zip` takes the artifact `dmdext`,
+which arrives as `dmdext.zip`. The widening applies to an actions source's rows
+everywhere, not only in the menu.
+
+An older version's file lands at the destination the source's keys give it,
+which is usually the name a newer version's file already occupies. A row a pick
+moved — from the release menu or from the dropdown — is therefore told to
+replace what sits at its destination: naming the version to download is the
+reason for putting that version's bytes there, and the file already there, of
+the right size, is one a plain download calls up to date and skips. The rule
+belongs to the rows the pick moved and to nothing else. A row left on the
+version it showed keeps the skip, which is what lets a stopped run resume its
+rows from where they stopped, and a CLI run never moves a row, so `-f` /
+`--force` stays the only way to replace a file from the command line. A picked
+file that is extracted replaces the files it wrote, as leaving them as the
+newer version's would mean not getting the version that was asked for. A pick
+also throws out the half written `.part` pieces lying at the paths it takes
+over: those are the bytes of a build the pick did not name, and a transfer
+resuming from them would put them at the front of the file that was asked for.
+A source with `version_suffix = true` names each version its own file, and
+there every pick lands on its own path — the pieces of the version being left
+stay resumable.
 
 ---
 
